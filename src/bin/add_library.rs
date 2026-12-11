@@ -306,19 +306,7 @@ fn hash_file_content(file_path: &Path) -> Result<String> {
 }
 
 
-struct AddWorkerWriters {
-    fna_writer: SizedWriter,
-    map_writer: BufWriter<File>,
-}
-
-impl Drop for AddWorkerWriters {
-    fn drop(&mut self) {
-        let _ = self.fna_writer.flush();
-        let _ = self.map_writer.flush();
-    }
-}
-
-/// 并行添加 FASTA 文件，每个 Rayon worker 独立持有写入器（无全局锁竞争）
+/// 并行添加 FASTA 文件，固定 `num_workers <= num_threads` 个动态负载均衡写入器（无文件数膨胀、无全局锁竞争）
 fn add_fna_parallel(
     fasta_files: &Vec<PathBuf>,
     database: &PathBuf,
@@ -326,34 +314,43 @@ fn add_fna_parallel(
     max_file_size: u64,
     run_prefix: String,
 ) -> Result<()> {
-    let next_worker_id = AtomicUsize::new(0);
+    if fasta_files.is_empty() {
+        return Ok(());
+    }
+    let num_workers = rayon::current_num_threads().min(fasta_files.len()).max(1);
+    let next_idx = AtomicUsize::new(0);
 
-    fasta_files.par_iter().try_for_each_init(
-        || Option::<AddWorkerWriters>::None,
-        |worker_state, fasta_file| -> Result<()> {
-            let writers = worker_state.get_or_insert_with(|| {
-                let wid = next_worker_id.fetch_add(1, Ordering::Relaxed);
-                let fna_writer =
-                    SizedWriter::new(&library_dir, run_prefix.clone(), wid, max_file_size).unwrap();
+    (0..num_workers).into_par_iter().try_for_each(|wid| -> Result<()> {
+        let mut writers: Option<(SizedWriter, BufWriter<File>)> = None;
+
+        loop {
+            let i = next_idx.fetch_add(1, Ordering::Relaxed);
+            if i >= fasta_files.len() {
+                break;
+            }
+            if writers.is_none() {
+                let fw = SizedWriter::new(&library_dir, run_prefix.clone(), wid, max_file_size)?;
                 let seqid2taxid_path = database.join(format!("add_seqid2taxid_{}.map", wid));
-                let map_writer = BufWriter::with_capacity(
+                let mw = BufWriter::with_capacity(
                     64 * 1024,
                     OpenOptions::new()
                         .create(true)
                         .write(true)
                         .append(true)
-                        .open(&seqid2taxid_path)
-                        .unwrap(),
+                        .open(&seqid2taxid_path)?,
                 );
-                AddWorkerWriters {
-                    fna_writer,
-                    map_writer,
-                }
-            });
+                writers = Some((fw, mw));
+            }
+            let (ref mut fna_writer, ref mut map_writer) = writers.as_mut().unwrap();
+            process_fasta_file(&fasta_files[i], map_writer, fna_writer)?;
+        }
 
-            process_fasta_file(fasta_file, &mut writers.map_writer, &mut writers.fna_writer)
-        },
-    )
+        if let Some((mut fna_writer, mut map_writer)) = writers {
+            fna_writer.flush()?;
+            map_writer.flush()?;
+        }
+        Ok(())
+    })
 }
 
 pub fn run(args: Args) -> Result<()> {

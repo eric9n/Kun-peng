@@ -190,18 +190,6 @@ fn process_gz_file(
     Ok(())
 }
 
-struct WorkerWriters {
-    fna_writer: SizedWriter,
-    map_writer: BufWriter<File>,
-}
-
-impl Drop for WorkerWriters {
-    fn drop(&mut self) {
-        let _ = self.fna_writer.flush();
-        let _ = self.map_writer.flush();
-    }
-}
-
 const PREFIX: &'static str = "assembly_summary";
 const SUFFIX: &'static str = "txt";
 
@@ -214,52 +202,56 @@ fn merge_fna_parallel(
     let pattern = format!(r"{}_(\S+)\.{}", PREFIX, SUFFIX);
     let file_site = regex::Regex::new(&pattern).unwrap();
 
-    let is_empty = AtomicBool::new(true);
-    let next_worker_id = AtomicUsize::new(0);
-
+    let mut all_gz_files: Vec<(PathBuf, String)> = Vec::new();
     for assembly_file in assembly_files {
         if let Some(caps) = file_site.captures(assembly_file.to_string_lossy().as_ref()) {
             if let Some(matched) = caps.get(1) {
                 let gz_files = parse_assembly_fna(assembly_file, matched.as_str())?;
-
-                gz_files.par_iter().for_each_init(
-                    || Option::<WorkerWriters>::None,
-                    |worker_state, (gz_file, taxid)| {
-                        let writers = worker_state.get_or_insert_with(|| {
-                            let wid = next_worker_id.fetch_add(1, Ordering::Relaxed);
-                            let fna_writer =
-                                SizedWriter::new(&library_dir, wid, max_file_size).unwrap();
-                            let seqid2taxid_path =
-                                database.join(format!("seqid2taxid_{}.map", wid));
-                            let map_writer = BufWriter::with_capacity(
-                                64 * 1024,
-                                OpenOptions::new()
-                                    .create(true)
-                                    .write(true)
-                                    .append(true)
-                                    .open(&seqid2taxid_path)
-                                    .unwrap(),
-                            );
-                            WorkerWriters {
-                                fna_writer,
-                                map_writer,
-                            }
-                        });
-
-                        if let Err(e) = process_gz_file(
-                            &gz_file,
-                            &mut writers.map_writer,
-                            &mut writers.fna_writer,
-                            &taxid,
-                        ) {
-                            eprintln!("process_gz_file error: {}", e);
-                        } else {
-                            is_empty.store(false, Ordering::Relaxed);
-                        }
-                    },
-                );
+                all_gz_files.extend(gz_files);
             }
         }
+    }
+
+    let is_empty = AtomicBool::new(true);
+    if !all_gz_files.is_empty() {
+        let num_workers = rayon::current_num_threads().min(all_gz_files.len()).max(1);
+        let next_idx = AtomicUsize::new(0);
+
+        (0..num_workers).into_par_iter().for_each(|wid| {
+            let mut writers: Option<(SizedWriter, BufWriter<File>)> = None;
+
+            loop {
+                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                if i >= all_gz_files.len() {
+                    break;
+                }
+                let (ref mut fna_writer, ref mut map_writer) = writers.get_or_insert_with(|| {
+                    let fw = SizedWriter::new(&library_dir, wid, max_file_size).unwrap();
+                    let seqid2taxid_path = database.join(format!("seqid2taxid_{}.map", wid));
+                    let mw = BufWriter::with_capacity(
+                        64 * 1024,
+                        OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .append(true)
+                            .open(&seqid2taxid_path)
+                            .unwrap(),
+                    );
+                    (fw, mw)
+                });
+                let (ref gz_file, ref taxid) = all_gz_files[i];
+                if let Err(e) = process_gz_file(gz_file, map_writer, fna_writer, taxid) {
+                    eprintln!("process_gz_file error: {}", e);
+                } else {
+                    is_empty.store(false, Ordering::Relaxed);
+                }
+            }
+
+            if let Some((mut fna_writer, mut map_writer)) = writers {
+                let _ = fna_writer.flush();
+                let _ = map_writer.flush();
+            }
+        });
     }
 
     let seqid_files = find_files(database, "seqid2taxid_", "map");
