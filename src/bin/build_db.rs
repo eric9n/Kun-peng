@@ -1,11 +1,12 @@
 // 使用时需要引用模块路径
 use clap::Parser;
 use kun_peng::compact_hash::HashConfig;
-use kun_peng::db::process_k2file;
+use kun_peng::db::process_k2file_with_buf;
 use kun_peng::taxonomy::Taxonomy;
 use kun_peng::utils::find_and_trans_files;
 use std::fs::remove_file;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU32;
 use std::time::Instant;
 
 #[derive(Parser, Debug, Clone)]
@@ -31,16 +32,18 @@ pub fn run(database: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut size: usize = 0;
 
+    let mut page_buf: Vec<AtomicU32> = Vec::new();
     println!("start process k2 files...");
     for (i, chunk_file) in &chunk_files {
         // 计算持续时间
-        let count = process_k2file(
+        let count = process_k2file_with_buf(
             hash_config,
             &k2d_dir,
             &chunk_file,
             &taxonomy,
             hash_config.hash_capacity,
             *i,
+            &mut page_buf,
         )?;
         size += count;
         let duration = start.elapsed();

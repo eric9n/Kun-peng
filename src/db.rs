@@ -1,6 +1,7 @@
-use crate::compact_hash::{Compact, HashConfig, Slot};
-// use crate::mmscanner::MinimizerScanner;
+use crate::compact_hash::{Compact, FastDivider, HashConfig, Slot};
 use crate::taxonomy::{NCBITaxonomy, Taxonomy};
+#[cfg(target_endian = "little")]
+use bytemuck::cast_slice;
 use seqkmer::{read_parallel, BufferFastaReader, Meros};
 
 use crate::utils::open_file;
@@ -10,21 +11,15 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Result as IOResult, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 // Define the number of Cells processed per batch
 const BATCH_SIZE: usize = 81920;
 
-/// Sets a cell in the page with the given item, handling collisions and LCA calculations
-///
-/// # Arguments
-///
-/// * `taxonomy` - The taxonomy used for LCA calculations
-/// * `page` - The page of AtomicU32 cells
-/// * `item` - The Slot item to be set
-/// * `page_size` - The size of the page
-/// * `value_bits` - The number of bits used for the value
-/// * `value_mask` - The mask used to extract the value
+/// Sets a cell in the page with the given item, handling collisions and LCA calculations.
+/// Uses Read-before-CAS to avoid unnecessary atomic writes and cache-line invalidation
+/// on probe misses and idempotent duplicate k-mers.
+#[inline]
 fn set_page_cell(
     taxonomy: &Taxonomy,
     page: &[AtomicU32],
@@ -33,109 +28,119 @@ fn set_page_cell(
     value_bits: usize,
     value_mask: usize,
 ) {
-    let mut idx = item.idx % page_size;
+    let mut idx = if item.idx < page_size {
+        item.idx
+    } else {
+        item.idx % page_size
+    };
     let item_taxid: u32 = item.value.right(value_mask).to_u32();
     let compact_key = item.value.left(value_bits);
     let first_idx = idx;
 
     loop {
-        let result = page[idx].fetch_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
+        let mut current = page[idx].load(Ordering::Relaxed);
+        loop {
             let current_taxid = current.right(value_mask).to_u32();
-            let current_key = current.left(value_bits);
-
-            if current == 0 || current_taxid == u32::default() {
-                Some(item.value)
-            } else if current_key == compact_key {
-                let new_taxid = taxonomy.lca(item_taxid, current_taxid);
-                Some(u32::combined(compact_key, new_taxid, value_bits))
-            } else {
-                None // Current value doesn't match, try the next index
-            }
-        });
-
-        match result {
-            Ok(_) => {
-                // `fetch_update` 成功 (我们写入了数据或LCA)
-                // 任务完成，退出循环
-                break;
-            }
-            Err(_) => {
-                // `fetch_update` 失败 (返回 None)，意味着 slot 被
-                // 另一个 *不同的 key* 占用了。我们必须进行线性探测。
-                idx = (idx + 1) % page_size;
-                if idx == first_idx {
-                    // 我们已经绕了完整的一圈，没有找到空位
-                    // TODO: 在这里添加哈希页已满的日志或错误处理
-                    break; // 放弃
+            if current == 0 || current_taxid == 0 {
+                match page[idx].compare_exchange_weak(
+                    current,
+                    item.value,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => {
+                        current = actual;
+                        continue;
+                    }
                 }
-                // 继续下一次 `loop` 迭代，尝试新的 `idx`
             }
+
+            let current_key = current.left(value_bits);
+            if current_key == compact_key {
+                // Fast path: identical (compact_key, taxid) already stored -> zero writes!
+                if current_taxid == item_taxid {
+                    return;
+                }
+                let new_taxid = taxonomy.lca(item_taxid, current_taxid);
+                if new_taxid == current_taxid {
+                    return;
+                }
+                let new_val = u32::combined(compact_key, new_taxid, value_bits);
+                match page[idx].compare_exchange_weak(
+                    current,
+                    new_val,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => {
+                        current = actual;
+                        continue;
+                    }
+                }
+            }
+
+            // Slot occupied by a different key -> linear probe without triggering CAS
+            break;
+        }
+
+        idx += 1;
+        if idx == page_size {
+            idx = 0;
+        }
+        if idx == first_idx {
+            break;
         }
     }
 }
 
-/// Writes the hash table to a file
-///
-/// # Arguments
-///
-/// * `page` - The page of AtomicU32 cells to write
-/// * `file_path` - The path to the output file
-/// * `page_index` - The index of the current page
-/// * `capacity` - The capacity of the page
-///
-/// # Returns
-///
-/// The number of non-zero items written to the file
+/// Writes the hash table to a file using bulk zero-copy writes on little-endian platforms.
 fn write_hashtable_to_file(
-    page: &Vec<AtomicU32>,
+    page: &[AtomicU32],
     file_path: &PathBuf,
     page_index: u64,
     capacity: u64,
 ) -> IOResult<usize> {
-    // Open the file for writing
     let file = File::create(file_path)?;
-    let mut writer = BufWriter::new(file);
-    let mut count = 0;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
     writer.write_u64::<LittleEndian>(page_index)?;
     writer.write_u64::<LittleEndian>(capacity)?;
 
-    for item in page {
-        let value = item.load(Ordering::Relaxed);
-        if value != 0 {
-            count += 1;
-        }
+    // Safe to view `&[AtomicU32]` as `&[u32]` here because all parallel writers have completed
+    // and we hold an immutable borrow with no concurrent mutations.
+    let raw_slice: &[u32] =
+        unsafe { std::slice::from_raw_parts(page.as_ptr() as *const u32, page.len()) };
 
-        writer.write_u32::<LittleEndian>(value)?;
+    let count = raw_slice.par_iter().filter(|&&v| v != 0).count();
+
+    #[cfg(target_endian = "little")]
+    {
+        writer.write_all(cast_slice::<u32, u8>(raw_slice))?;
     }
 
-    writer.flush()?; // Ensure all content is written to the file
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &value in raw_slice {
+            writer.write_u32::<LittleEndian>(value)?;
+        }
+    }
+
+    writer.flush()?;
     Ok(count)
 }
 
-/// Processes a k2 file and updates the hash table
-///
-/// # Arguments
-///
-/// * `config` - The HashConfig for the process
-/// * `database` - The path to the database
-/// * `chunk_file` - The path to the chunk file
-/// * `taxonomy` - The taxonomy used for processing
-/// * `page_size` - The size of each page
-/// * `page_index` - The index of the current page
-///
-/// # Returns
-///
-/// The number of items processed
-pub fn process_k2file(
+/// Processes a k2 file and updates the hash table, reusing a caller-supplied `page_buf`
+/// to avoid repeated multi-GB OS allocations across partitions.
+pub fn process_k2file_with_buf(
     config: HashConfig,
     database: &PathBuf,
     chunk_file: &PathBuf,
     taxonomy: &Taxonomy,
     page_size: usize,
     page_index: usize,
+    page_buf: &mut Vec<AtomicU32>,
 ) -> IOResult<usize> {
-    let total_counter = AtomicUsize::new(0);
-
     let value_mask = config.value_mask;
     let value_bits = config.value_bits;
 
@@ -145,35 +150,78 @@ pub fn process_k2file(
     let capacity = end_index - start_index;
     let page_file = database.join(format!("hash_{}.k2d", page_index));
 
-    let page: Vec<AtomicU32> = (0..capacity).map(|_| AtomicU32::new(0)).collect();
+    // Reuse page_buf across partitions: zero existing slice and grow only if needed
+    let existing = page_buf.len().min(capacity);
+    if existing > 0 {
+        page_buf[..existing]
+            .par_iter()
+            .for_each(|cell| cell.store(0, Ordering::Relaxed));
+    }
+    if page_buf.len() < capacity {
+        page_buf.resize_with(capacity, || AtomicU32::new(0));
+    }
+    let page: &[AtomicU32] = &page_buf[..capacity];
 
     let file = open_file(&chunk_file)?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
 
     let cell_size = std::mem::size_of::<Slot<u32>>();
     let batch_buffer_size = cell_size * BATCH_SIZE;
     let mut batch_buffer = vec![0u8; batch_buffer_size];
+    let mut leftover = 0usize;
 
-    while let Ok(bytes_read) = reader.read(&mut batch_buffer) {
+    loop {
+        let bytes_read = reader.read(&mut batch_buffer[leftover..])?;
         if bytes_read == 0 {
             break;
-        } // End of file
+        }
 
-        // Process the read data batch
-        let cells_in_batch = bytes_read / cell_size;
+        let total_bytes = leftover + bytes_read;
+        let cells_in_batch = total_bytes / cell_size;
+        let consumed_bytes = cells_in_batch * cell_size;
 
-        let cells = unsafe {
-            std::slice::from_raw_parts(batch_buffer.as_ptr() as *const Slot<u32>, cells_in_batch)
-        };
-        cells.par_iter().for_each(|item| {
-            set_page_cell(taxonomy, &page, item, capacity, value_bits, value_mask);
-        });
-        total_counter.fetch_add(cells.len(), Ordering::SeqCst);
+        if cells_in_batch > 0 {
+            let cells = unsafe {
+                std::slice::from_raw_parts(
+                    batch_buffer.as_ptr() as *const Slot<u32>,
+                    cells_in_batch,
+                )
+            };
+            cells.par_iter().for_each(|item| {
+                set_page_cell(taxonomy, page, item, capacity, value_bits, value_mask);
+            });
+        }
+
+        leftover = total_bytes - consumed_bytes;
+        if leftover > 0 {
+            batch_buffer.copy_within(consumed_bytes..total_bytes, 0);
+        }
     }
 
     let size_count =
-        write_hashtable_to_file(&page, &page_file, page_index as u64, capacity as u64)?;
+        write_hashtable_to_file(page, &page_file, page_index as u64, capacity as u64)?;
     Ok(size_count)
+}
+
+/// Processes a k2 file and updates the hash table.
+pub fn process_k2file(
+    config: HashConfig,
+    database: &PathBuf,
+    chunk_file: &PathBuf,
+    taxonomy: &Taxonomy,
+    page_size: usize,
+    page_index: usize,
+) -> IOResult<usize> {
+    let mut page_buf = Vec::new();
+    process_k2file_with_buf(
+        config,
+        database,
+        chunk_file,
+        taxonomy,
+        page_size,
+        page_index,
+        &mut page_buf,
+    )
 }
 
 /// Generates a taxonomy tree file
@@ -257,44 +305,54 @@ pub fn convert_fna_to_k2_format<P: AsRef<Path>>(
     let mut reader = BufferFastaReader::from_path(fna_file, 1).unwrap();
     let value_bits = hash_config.value_bits;
     let cell_size = std::mem::size_of::<Slot<u32>>();
+    let chunk_div = FastDivider::new(chunk_size as u64);
+    let num_partitions = writers.len();
 
     read_parallel(
         &mut reader,
         threads,
         &meros,
         |seqs| {
-            let mut k2_cell_list = Vec::new();
+            let mut buckets: Vec<Vec<Slot<u32>>> =
+                (0..num_partitions).map(|_| Vec::new()).collect();
 
             for record in seqs {
                 let header = &record.header;
-                record.body.apply_mut(|m_iter| {
-                    if let Some(ext_taxid) = id_to_taxon_map.get(&header.id) {
-                        let taxid = taxonomy.get_internal_id(*ext_taxid);
-                        let k2_cell: Vec<(usize, Slot<u32>)> = m_iter
-                            .map(|(_, hash_key)| {
-                                let index: usize = hash_config.index(hash_key);
-                                let idx = index % chunk_size;
-                                let partition_index = index / chunk_size;
-                                let cell =
-                                    Slot::new(idx, u32::hash_value(hash_key, value_bits, taxid));
-                                (partition_index, cell)
-                            })
-                            .collect();
-
-                        k2_cell_list.extend_from_slice(&k2_cell);
-                    }
-                });
+                if let Some(ext_taxid) = id_to_taxon_map.get(&header.id) {
+                    let taxid = taxonomy.get_internal_id(*ext_taxid);
+                    record.body.apply_mut(|m_iter| {
+                        for (_, hash_key) in m_iter {
+                            let index: usize = hash_config.index(hash_key);
+                            let (partition_index, idx) = chunk_div.div_rem(index as u64);
+                            let cell = Slot::new(
+                                idx as usize,
+                                u32::hash_value(hash_key, value_bits, taxid),
+                            );
+                            if let Some(bucket) = buckets.get_mut(partition_index as usize) {
+                                bucket.push(cell);
+                            }
+                        }
+                    });
+                }
             }
 
-            k2_cell_list
+            buckets
         },
         |record_sets| {
             while let Some(data) = record_sets.next() {
-                let k2_cell_map = data.unwrap();
-                for cell in k2_cell_map {
-                    let partition_index = cell.0;
+                let buckets = data.unwrap();
+                for (partition_index, bucket) in buckets.into_iter().enumerate() {
+                    if bucket.is_empty() {
+                        continue;
+                    }
                     if let Some(writer) = writers.get_mut(partition_index) {
-                        writer.write_all(&cell.1.as_slice(cell_size)).unwrap();
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                bucket.as_ptr() as *const u8,
+                                bucket.len() * cell_size,
+                            )
+                        };
+                        writer.write_all(bytes).unwrap();
                     }
                 }
             }

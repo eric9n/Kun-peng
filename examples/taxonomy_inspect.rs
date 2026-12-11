@@ -23,9 +23,12 @@ fn lineage_for_taxid(taxonomy: &Taxonomy, taxid: u64) -> Option<String> {
         return None;
     }
 
-    let path = taxonomy.path_cache.get(&internal_id)?;
+    let path = taxonomy.get_path(internal_id);
+    if path.is_empty() {
+        return None;
+    }
     let mut pieces = Vec::with_capacity(path.len());
-    for internal in path {
+    for internal in &path {
         let node = taxonomy.nodes.get(*internal as usize)?;
         let rank = read_cstring(&taxonomy.rank_data, node.rank_offset);
         let name = read_cstring(&taxonomy.name_data, node.name_offset);

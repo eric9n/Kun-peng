@@ -198,7 +198,7 @@ pub fn create_partition_writers(partition_files: &Vec<PathBuf>) -> Vec<BufWriter
                 .create(true) // Create the file if it doesn't exist
                 .open(item)
                 .unwrap();
-            BufWriter::new(file)
+            BufWriter::with_capacity(64 * 1024, file)
         })
         .collect()
 }
@@ -210,7 +210,7 @@ pub fn create_sample_file<P: AsRef<Path>>(filename: P) -> BufWriter<File> {
         .create(true) // Create the file if it doesn't exist
         .open(filename)
         .unwrap();
-    BufWriter::new(file)
+    BufWriter::with_capacity(64 * 1024, file)
 }
 
 use regex::Regex;

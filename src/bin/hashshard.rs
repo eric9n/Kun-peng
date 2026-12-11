@@ -1,15 +1,14 @@
 use clap::Parser;
 use kun_peng::args::parse_size;
 use kun_peng::compact_hash::HashConfig;
-// use memmap2::MmapOptions;
+use rayon::prelude::*;
 use std::fs::{self, create_dir_all, File, OpenOptions};
-use std::io::BufWriter;
-use std::io::{self, BufReader, Read, Result as IOResult, Seek, Write};
+use std::io::{self, BufWriter, Read, Result as IOResult, Seek, Write};
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
 
-fn mmap_read_write<P: AsRef<Path>, Q: AsRef<Path>>(
+fn stream_copy_shard<P: AsRef<Path>, Q: AsRef<Path>>(
     source_path: P,
     dest_path: Q,
     partition: usize,
@@ -17,26 +16,28 @@ fn mmap_read_write<P: AsRef<Path>, Q: AsRef<Path>>(
     offset: u64,
     length: usize,
 ) -> IOResult<()> {
-    // 打开目标文件，准备写入数据
-    let mut dest_file = BufWriter::new(File::create(dest_path)?);
+    const STREAM_BUF_SIZE: usize = 8 * 1024 * 1024; // 8 MiB streaming buffer
+
+    let mut dest_file = BufWriter::with_capacity(256 * 1024, File::create(dest_path)?);
     dest_file
         .write_all(&partition.to_le_bytes())
-        .expect("Failed to write capacity");
+        .expect("Failed to write partition");
     dest_file
         .write_all(&cap.to_le_bytes())
         .expect("Failed to write capacity");
 
-    // 打开源文件，并创建一个缓冲读取器
     let mut file = OpenOptions::new().read(true).open(&source_path)?;
     file.seek(io::SeekFrom::Start(offset))?;
-    let mut reader = BufReader::new(file);
 
-    // 创建一个缓冲区，用于存储读取的数据
-    let mut buffer = vec![0; length];
-    reader.read_exact(&mut buffer)?;
-
-    // 将读取的数据写入目标文件
-    dest_file.write_all(&buffer)?;
+    let mut buffer = vec![0u8; length.min(STREAM_BUF_SIZE)];
+    let mut remaining = length;
+    while remaining > 0 {
+        let to_read = remaining.min(buffer.len());
+        file.read_exact(&mut buffer[..to_read])?;
+        dest_file.write_all(&buffer[..to_read])?;
+        remaining -= to_read;
+    }
+    dest_file.flush()?;
 
     Ok(())
 }
@@ -87,7 +88,7 @@ pub fn run(args: Args) -> IOResult<()> {
 
     hash_config.write_to_file(config_file)?;
 
-    for i in 1..=partition {
+    (1..=partition).into_par_iter().try_for_each(|i| -> IOResult<()> {
         let chunk_file = k2d_dir.join(format!("hash_{}.k2d", i));
         let offset = (32 + args.hash_capacity * (i - 1) * b_size) as u64;
         let mut length = args.hash_capacity * b_size;
@@ -95,8 +96,8 @@ pub fn run(args: Args) -> IOResult<()> {
             length = file_len - offset as usize;
         }
         let cap = length / b_size;
-        mmap_read_write(&index_filename, chunk_file, i, cap, offset, length)?
-    }
+        stream_copy_shard(&index_filename, chunk_file, i, cap, offset, length)
+    })?;
 
     // 计算持续时间
     let duration = start.elapsed();

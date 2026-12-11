@@ -3,7 +3,7 @@ use crate::taxonomy::Taxonomy;
 use std::collections::HashMap;
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 /// Calculates clade counts based on the taxonomy and call counts
@@ -87,8 +87,8 @@ fn extract_string_from_offset(data: &[u8], offset: usize) -> &str {
 /// # Returns
 ///
 /// An io::Result indicating success or failure of the write operation
-fn print_mpa_style_report_line(
-    file: &mut File,
+fn print_mpa_style_report_line<W: Write>(
+    file: &mut W,
     clade_count: u64,
     taxonomy_line: &str,
 ) -> io::Result<()> {
@@ -109,9 +109,9 @@ fn print_mpa_style_report_line(
 /// # Returns
 ///
 /// An io::Result indicating success or failure of the operation
-fn mpa_report_dfs(
+fn mpa_report_dfs<W: Write>(
     taxid: u64,
-    file: &mut File,
+    file: &mut W,
     report_zeros: bool,
     taxonomy: &Taxonomy,
     clade_counts: &HashMap<u64, u64>,
@@ -206,7 +206,7 @@ pub fn report_mpa_style<P: AsRef<Path>>(
 
     let clade_counts = get_clade_counts(taxonomy, &call_counts);
 
-    let mut file = File::create(filename)?;
+    let mut file = BufWriter::with_capacity(64 * 1024, File::create(filename)?);
     let mut taxonomy_names: Vec<String> = Vec::new();
 
     mpa_report_dfs(
@@ -216,7 +216,8 @@ pub fn report_mpa_style<P: AsRef<Path>>(
         taxonomy,
         &clade_counts,
         &mut taxonomy_names,
-    )
+    )?;
+    file.flush()
 }
 
 /// Prints a line in Kraken-style report format
@@ -236,8 +237,8 @@ pub fn report_mpa_style<P: AsRef<Path>>(
 /// # Returns
 ///
 /// An io::Result indicating success or failure of the write operation
-pub fn print_kraken_style_report_line(
-    file: &mut File,
+pub fn print_kraken_style_report_line<W: Write>(
+    file: &mut W,
     report_kmer_data: bool,
     total_seqs: u64,
     clade_counter: &mut ReadCounter,
@@ -295,9 +296,9 @@ pub fn print_kraken_style_report_line(
 /// # Returns
 ///
 /// An io::Result indicating success or failure of the operation
-pub fn kraken_report_dfs(
+pub fn kraken_report_dfs<W: Write>(
     taxid: u64,
-    file: &mut File,
+    file: &mut W,
     report_zeros: bool,
     report_kmer_data: bool,
     taxonomy: &Taxonomy,
@@ -415,7 +416,7 @@ pub fn report_kraken_style<P: AsRef<Path>>(
 ) -> io::Result<()> {
     let mut clade_counters = get_clade_counters(taxonomy, call_counters);
 
-    let mut file = File::create(filename)?;
+    let mut file = BufWriter::with_capacity(64 * 1024, File::create(filename)?);
 
     // Handle the special case for unclassified sequences
     if total_unclassified != 0 || report_zeros {
@@ -447,5 +448,6 @@ pub fn report_kraken_style<P: AsRef<Path>>(
         'R',
         -1,
         0,
-    )
+    )?;
+    file.flush()
 }

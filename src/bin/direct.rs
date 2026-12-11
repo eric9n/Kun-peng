@@ -1,18 +1,19 @@
 use clap::Parser;
-use kun_peng::classify::process_hitgroup;
-use kun_peng::compact_hash::{CHTable, Compact, HashConfig, Row};
-use kun_peng::readcounts::{TaxonCounters, TaxonCountersDash};
+use kun_peng::classify::classify_and_write_hit_string;
+use kun_peng::compact_hash::{CHTable, Compact, FastDivider, HashConfig, Row};
+use kun_peng::readcounts::TaxonCounters;
 use kun_peng::report::report_kraken_style;
 use kun_peng::taxonomy::Taxonomy;
 use kun_peng::utils::{create_sample_file, find_and_sort_files, get_lastest_file_index};
-use kun_peng::{HitGroup, IndexOptions};
-use seqkmer::{read_parallel, Base, FastxReader, Meros, MinimizerIterator, OptionPair, Reader};
-use std::collections::HashMap;
+use kun_peng::IndexOptions;
+use seqkmer::{
+    read_parallel_ref, BaseRef, FastxReader, Meros, MinimizerIterator, OptionPair, Reader,
+};
+use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 #[derive(Parser, Debug, Clone)]
@@ -83,21 +84,46 @@ fn process_seq(
     rows: &mut Vec<Row>,
     m_iter: &mut MinimizerIterator,
     hash_config: &HashConfig,
+    chunk_div: &FastDivider,
     chtable: &CHTable,
     offset: usize,
 ) -> usize {
-    let chunk_size = hash_config.hash_capacity;
+    const PREFETCH_DIST: usize = 8;
     let value_bits = hash_config.value_bits;
-    let data: Vec<(usize, u64)> = m_iter.collect();
-    for (sort, hash_key) in data {
-        let (idx, compacted) = hash_config.compact(hash_key);
-        let partition_index = idx / chunk_size;
-        let index = idx % chunk_size;
+    let mut ring: [(usize, usize, u32, usize); PREFETCH_DIST] = [(0, 0, 0, 0); PREFETCH_DIST];
+    let mut head = 0usize;
+    let mut count = 0usize;
 
-        let taxid = chtable.get_from_page(index, compacted, partition_index);
+    for (sort, hash_key) in m_iter.by_ref() {
+        let (idx, compacted) = hash_config.compact(hash_key);
+        let (partition_index, index) = chunk_div.div_rem(idx as u64);
+        let partition_index = partition_index as usize;
+        let index = index as usize;
+
+        chtable.prefetch_page_index(index, partition_index);
+
+        if count == PREFETCH_DIST {
+            let (p_sort, p_part, p_comp, p_idx) = ring[head];
+            let taxid = chtable.get_from_page(p_idx, p_comp, p_part);
+            if taxid > 0 {
+                let high = u32::combined(p_comp, taxid, value_bits);
+                let row = Row::new(high, 0, p_sort as u32 + 1 + offset as u32);
+                rows.push(row);
+            }
+            ring[head] = (sort, partition_index, compacted, index);
+            head = (head + 1) & (PREFETCH_DIST - 1);
+        } else {
+            ring[(head + count) & (PREFETCH_DIST - 1)] = (sort, partition_index, compacted, index);
+            count += 1;
+        }
+    }
+
+    for i in 0..count {
+        let (p_sort, p_part, p_comp, p_idx) = ring[(head + i) & (PREFETCH_DIST - 1)];
+        let taxid = chtable.get_from_page(p_idx, p_comp, p_part);
         if taxid > 0 {
-            let high = u32::combined(compacted, taxid, value_bits);
-            let row = Row::new(high, 0, sort as u32 + 1 + offset as u32);
+            let high = u32::combined(p_comp, taxid, value_bits);
+            let row = Row::new(high, 0, p_sort as u32 + 1 + offset as u32);
             rows.push(row);
         }
     }
@@ -105,42 +131,69 @@ fn process_seq(
 }
 
 fn process_record(
-    marker: &mut Base<MinimizerIterator>,
+    marker: &mut BaseRef<'_, MinimizerIterator<'_>>,
     args: &Args,
     taxonomy: &Taxonomy,
     chtable: &CHTable,
     hash_config: &HashConfig,
-    cur_taxon_counts: &TaxonCountersDash,
-    classify_counter: &AtomicUsize,
-) -> String {
-    let id = &marker.header.id.clone();
-    let rows: Vec<Row> = marker
-        .fold(|rows, m_iter, offset| process_seq(rows, m_iter, &hash_config, chtable, offset));
+    chunk_div: &FastDivider,
+    rows: &mut Vec<Row>,
+    hit_buf: &mut String,
+    counts: &mut Vec<(u32, u64)>,
+    local_taxon_counts: &mut TaxonCounters,
+    buffer: &mut String,
+) -> bool {
+    rows.clear();
+    match &mut marker.body {
+        OptionPair::Single(m_iter) => {
+            process_seq(rows, m_iter, hash_config, chunk_div, chtable, 0);
+        }
+        OptionPair::Pair(m_iter1, m_iter2) => {
+            let offset = process_seq(rows, m_iter1, hash_config, chunk_div, chtable, 0);
+            process_seq(rows, m_iter2, hash_config, chunk_div, chtable, offset);
+        }
+    }
 
-    let hits = HitGroup::new(rows, marker.range());
-    let seq_len_str = marker.fmt_seq_size();
-
-    let required_score = hits.required_score(args.confidence_threshold);
-    let hit_data = process_hitgroup(
-        &hits,
+    let range = marker.range();
+    let (status, ext_call, classified) = classify_and_write_hit_string(
+        rows,
+        &range,
         taxonomy,
-        classify_counter,
-        required_score,
+        args.confidence_threshold,
         args.minimum_hit_groups,
         hash_config.value_mask,
+        args.report_kmer_data,
+        counts,
+        local_taxon_counts,
+        hit_buf,
     );
 
-    hit_data.3.iter().for_each(|(key, value)| {
-        cur_taxon_counts
-            .entry(*key)
-            .or_default()
-            .merge(value)
-            .unwrap();
-    });
-    format!(
-        "{}\t{}\t{}\t{}\t{}\n",
-        hit_data.0, id, hit_data.1, seq_len_str, hit_data.2
-    )
+    match &marker.body {
+        OptionPair::Single(m_iter) => {
+            let _ = writeln!(
+                buffer,
+                "{}\t{}\t{}\t{}\t{}",
+                status,
+                marker.header.id,
+                ext_call,
+                m_iter.seq_size(),
+                hit_buf
+            );
+        }
+        OptionPair::Pair(m_iter1, m_iter2) => {
+            let _ = writeln!(
+                buffer,
+                "{}\t{}\t{}\t{}|{}\t{}",
+                status,
+                marker.header.id,
+                ext_call,
+                m_iter1.seq_size(),
+                m_iter2.seq_size(),
+                hit_buf
+            );
+        }
+    }
+    classified
 }
 
 fn process_fastx_file<R>(
@@ -160,69 +213,78 @@ where
         Some(ref file_path) => {
             let filename = file_path.join(format!("output_{}.txt", file_index));
             let file = File::create(filename)?;
-            Box::new(BufWriter::new(file)) as Box<dyn Write + Send>
+            Box::new(BufWriter::with_capacity(64 * 1024, file)) as Box<dyn Write + Send>
         }
-        None => Box::new(BufWriter::new(io::stdout())) as Box<dyn Write + Send>,
+        None => Box::new(BufWriter::with_capacity(64 * 1024, io::stdout())) as Box<dyn Write + Send>,
     };
 
-    let cur_taxon_counts = TaxonCountersDash::new();
+    let mut sample_taxon_counts = TaxonCounters::new();
+    let mut thread_sequences: usize = 0;
+    let mut thread_classified: usize = 0;
+    let chunk_div = FastDivider::new(hash_config.hash_capacity as u64);
 
-    let seq_counter = AtomicUsize::new(0);
-    let classify_counter = AtomicUsize::new(0);
-
-    let _ = read_parallel(
+    let _ = read_parallel_ref(
         reader,
         args.num_threads,
         &meros,
         |seqs| {
-            let mut buffer = String::new();
+            let mut buffer = String::with_capacity(seqs.len() * 64);
+            let mut rows: Vec<Row> = Vec::with_capacity(256);
+            let mut hit_buf = String::with_capacity(256);
+            let mut counts: Vec<(u32, u64)> = Vec::with_capacity(16);
+            let mut local_taxon_counts = TaxonCounters::new();
+            let mut local_seqs: usize = 0;
+            let mut local_classified: usize = 0;
+
             for record in seqs {
-                seq_counter.fetch_add(1, Ordering::SeqCst);
-                let output_line = process_record(
+                local_seqs += 1;
+                if process_record(
                     record,
                     args,
                     taxonomy,
                     chtable,
                     &hash_config,
-                    &cur_taxon_counts,
-                    &classify_counter,
-                );
-                buffer.push_str(&output_line);
+                    &chunk_div,
+                    &mut rows,
+                    &mut hit_buf,
+                    &mut counts,
+                    &mut local_taxon_counts,
+                    &mut buffer,
+                ) {
+                    local_classified += 1;
+                }
             }
 
-            buffer
+            (buffer, local_taxon_counts, local_seqs, local_classified)
         },
         |dataset| {
             while let Some(data) = dataset.next() {
-                let res = data.unwrap();
+                let (res, local_taxon_counts, local_seqs, local_classified) = data.unwrap();
                 writer
                     .write_all(res.as_bytes())
                     .expect("Failed to write date to file");
+                thread_sequences += local_seqs;
+                thread_classified += local_classified;
+                for (key, value) in local_taxon_counts {
+                    sample_taxon_counts
+                        .entry(key)
+                        .or_default()
+                        .merge(&value)
+                        .unwrap();
+                }
             }
         },
     );
+    writer.flush()?;
 
-    let mut sample_taxon_counts: HashMap<
-        u64,
-        kun_peng::readcounts::ReadCounts<
-            hyperloglogplus::HyperLogLogPlus<u64, kun_peng::KBuildHasher>,
-        >,
-    > = HashMap::new();
-    cur_taxon_counts.iter().for_each(|entry| {
+    for (key, value) in &sample_taxon_counts {
         total_taxon_counts
-            .entry(*entry.key())
+            .entry(*key)
             .or_default()
-            .merge(&entry.value())
+            .merge(value)
             .unwrap();
-        sample_taxon_counts
-            .entry(*entry.key())
-            .or_default()
-            .merge(&entry.value())
-            .unwrap();
-    });
+    }
 
-    let thread_sequences = seq_counter.load(Ordering::SeqCst);
-    let thread_classified = classify_counter.load(Ordering::SeqCst);
     if let Some(output) = &args.output_dir {
         let filename = output.join(format!("output_{}.kreport2", file_index));
         report_kraken_style(

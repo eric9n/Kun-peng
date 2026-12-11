@@ -6,7 +6,6 @@ use kun_peng::KBuildHasher;
 
 use seqkmer::{read_parallel, BufferFastaReader};
 use serde_json;
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -91,26 +90,24 @@ fn process_sequence<P: AsRef<Path>>(
         args.threads,
         &meros,
         |record_set| {
-            let mut minimizer_set = HashSet::new();
+            let mut local_hllp: HyperLogLogPlus<u64, KBuildHasher> =
+                HyperLogLogPlus::new(16, KBuildHasher::default()).unwrap();
 
             for record in record_set {
                 record.body.apply_mut(|m_iter| {
-                    let kmer_iter: HashSet<u64> = m_iter
-                        .filter(|(_, hash_key)| *hash_key & RANGE_MASK < range_n)
-                        .map(|(_, hash_key)| hash_key)
-                        .collect();
-
-                    minimizer_set.extend(kmer_iter);
+                    for (_, hash_key) in m_iter {
+                        if hash_key & RANGE_MASK < range_n {
+                            local_hllp.insert(&hash_key);
+                        }
+                    }
                 });
             }
-            minimizer_set
+            local_hllp
         },
         |record_sets| {
             while let Some(data) = record_sets.next() {
-                let m_set = data.unwrap();
-                for minimizer in m_set {
-                    hllp.insert(&minimizer);
-                }
+                let local_hllp = data.unwrap();
+                hllp.merge(&local_hllp).expect("hllp merge error");
             }
         },
     )

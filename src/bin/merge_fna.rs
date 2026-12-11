@@ -3,7 +3,8 @@ use flate2::read::GzDecoder;
 use kun_peng::args::parse_size;
 use kun_peng::utils::{find_files, open_file};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fmt::Write as FmtWrite;
 use std::fs::{create_dir_all, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Result, Write};
 use std::path::PathBuf;
@@ -45,7 +46,7 @@ impl SizedWriter {
             .append(true)
             .write(true)
             .open(&path)?;
-        let writer = BufWriter::new(file);
+        let writer = BufWriter::with_capacity(64 * 1024, file);
 
         Ok(Self {
             writer,
@@ -77,7 +78,7 @@ impl SizedWriter {
                 .append(true)
                 .write(true)
                 .open(&new_path)?;
-            self.writer = BufWriter::new(new_file);
+            self.writer = BufWriter::with_capacity(64 * 1024, new_file);
             self.bytes_written = 0;
         }
 
@@ -91,42 +92,49 @@ impl SizedWriter {
     }
 }
 
-fn parse_assembly_fna(assembly_file: &PathBuf, site: &str) -> Result<Vec<(String, String)>> {
-    let mut gz_files = Vec::new();
-    let file = open_file(&assembly_file)?;
-    let reader = BufReader::new(file);
-    let lines = reader.lines();
-
+fn parse_assembly_fna(assembly_file: &PathBuf, site: &str) -> Result<Vec<(PathBuf, String)>> {
     let parent_path = assembly_file
         .parent()
         .expect("Can't find assembly file parent directory");
-    for line in lines {
-        let line = line?;
-        if line.starts_with('#') {
-            continue;
+    let site_dir = parent_path.join(site);
+
+    // Pre-scan the local site directory ONCE instead of calling `exists()` per assembly row
+    let mut local_files: HashSet<std::ffi::OsString> = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(&site_dir) {
+        for entry in entries.flatten() {
+            local_files.insert(entry.file_name());
         }
+    }
+    if local_files.is_empty() {
+        return Ok(Vec::new());
+    }
 
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() > 19 {
-            let (taxid, _, ftp_path) = (fields[5], fields[11], fields[19]);
+    let mut gz_files = Vec::new();
+    let file = open_file(&assembly_file)?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut line = String::with_capacity(512);
 
-            if ftp_path == "na" {
-                continue;
+    while reader.read_line(&mut line)? != 0 {
+        if !line.starts_with('#') {
+            let trimmed = line.trim_end_matches(|c| c == '\n' || c == '\r');
+            let mut cols = trimmed.split('\t');
+            let taxid = cols.nth(5);
+            let ftp_path = cols.nth(13); // 5 + 1 + 13 = index 19
+            if let (Some(taxid), Some(ftp_path)) = (taxid, ftp_path) {
+                if ftp_path != "na" {
+                    let prefix = ftp_path
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default();
+                    let fname = format!("{}_genomic.fna.gz", prefix);
+                    if local_files.contains(std::ffi::OsStr::new(&fname)) {
+                        gz_files.push((site_dir.join(fname), taxid.to_string()));
+                    }
+                }
             }
-
-            // let levels = vec!["Complete Genome", "Chromosome"];
-            // if !levels.contains(&asm_level) {
-            //     continue;
-            // }
-
-            let fna_file_name = format!(
-                "{}/{}/{}_genomic.fna.gz",
-                parent_path.to_string_lossy(),
-                site,
-                ftp_path.split('/').last().unwrap_or_default()
-            );
-            gz_files.push((fna_file_name, taxid.into()));
         }
+        line.clear();
     }
     Ok(gz_files)
 }
@@ -135,40 +143,37 @@ fn process_gz_file(
     gz_file: &PathBuf,
     map_writer: &mut BufWriter<File>,
     fna_writer: &mut SizedWriter,
-    fna_start: &regex::Regex,
     taxid: &str,
 ) -> Result<()> {
     let file = open_file(gz_file)?;
-    let decompressor = GzDecoder::new(BufReader::new(file));
-    let mut reader = BufReader::new(decompressor);
+    let decompressor = GzDecoder::new(BufReader::with_capacity(64 * 1024, file));
+    let mut reader = BufReader::with_capacity(64 * 1024, decompressor);
 
     let mut line = String::new();
-    
+
     // fna_buffer 用于存储一个 *完整* 的 FASTA 记录
-    let mut fna_buffer = String::new(); 
+    let mut fna_buffer = String::new();
 
     while reader.read_line(&mut line)? != 0 {
-        if let Some(caps) = fna_start.captures(&line) {
-            // 找到了一个新的 FASTA 记录头 (>)
+        if let Some(rest) = line.strip_prefix('>') {
+            let seqid_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            if seqid_end > 0 {
+                let seqid = &rest[..seqid_end];
 
-            // 1. 写入 *上一个* 完整的 FASTA 记录 (如果它存在)
-            // SizedWriter 现在会接收一个以 ">taxid" 开头的完整记录，
-            // 它的文件分割逻辑可以正确运行了。
-            if !fna_buffer.is_empty() {
-                fna_writer.write(fna_buffer.as_bytes())?;
-                fna_buffer.clear();
+                // 1. 写入 *上一个* 完整的 FASTA 记录 (如果它存在)
+                if !fna_buffer.is_empty() {
+                    fna_writer.write(fna_buffer.as_bytes())?;
+                    fna_buffer.clear();
+                }
+
+                // 2. 为 *新* 记录处理 map 和 fna 头
+                writeln!(map_writer, "taxid|{}|{}\t{}", taxid, seqid, taxid)?;
+
+                // 开始在 fna_buffer 中累积 *新* 的 FASTA 记录
+                let _ = write!(fna_buffer, ">taxid|{}|{}", taxid, rest);
+            } else {
+                fna_buffer.push_str(&line);
             }
-
-            // 2. 为 *新* 记录处理 map 和 fna 头
-            let seqid = &caps[1];
-            
-            // 直接写入 map_writer (它本身有缓冲)
-            map_writer.write_all(
-                format!("taxid|{}|{}\t{}\n", taxid, seqid, taxid).as_bytes()
-            )?;
-
-            // 开始在 fna_buffer 中累积 *新* 的 FASTA 记录
-            fna_buffer.push_str(&format!(">taxid|{}|{}", taxid, &line[1..]));
         } else {
             // This is a sequence line, append it to the current fna_buffer
             fna_buffer.push_str(&line);
@@ -182,11 +187,19 @@ fn process_gz_file(
         fna_writer.write(fna_buffer.as_bytes())?;
     }
 
-    // Flush once at the end of the function
-    fna_writer.flush()?;
-    map_writer.flush()?;
-
     Ok(())
+}
+
+struct WorkerWriters {
+    fna_writer: SizedWriter,
+    map_writer: BufWriter<File>,
+}
+
+impl Drop for WorkerWriters {
+    fn drop(&mut self) {
+        let _ = self.fna_writer.flush();
+        let _ = self.map_writer.flush();
+    }
 }
 
 const PREFIX: &'static str = "assembly_summary";
@@ -201,52 +214,50 @@ fn merge_fna_parallel(
     let pattern = format!(r"{}_(\S+)\.{}", PREFIX, SUFFIX);
     let file_site = regex::Regex::new(&pattern).unwrap();
 
-    let fna_start: regex::Regex = regex::Regex::new(r"^>(\S+)").unwrap();
     let is_empty = AtomicBool::new(true);
-    let writers: Arc<Mutex<HashMap<usize, SizedWriter>>> = Arc::new(Mutex::new(HashMap::new()));
+    let next_worker_id = AtomicUsize::new(0);
 
     for assembly_file in assembly_files {
         if let Some(caps) = file_site.captures(assembly_file.to_string_lossy().as_ref()) {
             if let Some(matched) = caps.get(1) {
                 let gz_files = parse_assembly_fna(assembly_file, matched.as_str())?;
 
-                gz_files.par_iter().for_each(|(gz_path, taxid)| {
-                    let gz_file = PathBuf::from(&gz_path);
-                    if !gz_file.exists() {
-                        // eprintln!("{} does not exist", gz_file.to_string_lossy());
-                        return;
-                    }
+                gz_files.par_iter().for_each_init(
+                    || Option::<WorkerWriters>::None,
+                    |worker_state, (gz_file, taxid)| {
+                        let writers = worker_state.get_or_insert_with(|| {
+                            let wid = next_worker_id.fetch_add(1, Ordering::Relaxed);
+                            let fna_writer =
+                                SizedWriter::new(&library_dir, wid, max_file_size).unwrap();
+                            let seqid2taxid_path =
+                                database.join(format!("seqid2taxid_{}.map", wid));
+                            let map_writer = BufWriter::with_capacity(
+                                64 * 1024,
+                                OpenOptions::new()
+                                    .create(true)
+                                    .write(true)
+                                    .append(true)
+                                    .open(&seqid2taxid_path)
+                                    .unwrap(),
+                            );
+                            WorkerWriters {
+                                fna_writer,
+                                map_writer,
+                            }
+                        });
 
-                    let thread_index = rayon::current_thread_index().unwrap_or(0);
-                    let mut writers = writers.lock().unwrap();
-                    let mut fna_writer = writers.entry(thread_index).or_insert_with(|| {
-                        SizedWriter::new(&library_dir, thread_index, max_file_size).unwrap()
-                    });
-                    let seqid2taxid_path =
-                        database.join(format!("seqid2taxid_{}.map", thread_index));
-                    let mut map_writer = BufWriter::new(
-                        OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .append(true)
-                            .open(&seqid2taxid_path)
-                            .unwrap(),
-                    );
-
-                    if let Err(e) = process_gz_file(
-                        &gz_file,
-                        &mut map_writer,
-                        &mut fna_writer,
-                        &fna_start,
-                        &taxid,
-                    ) {
-                        eprintln!("process_gz_file error: {}", e);
-                    } else {
-                        fna_writer.flush().unwrap();
-                        map_writer.flush().unwrap();
-                        is_empty.fetch_and(false, Ordering::Relaxed);
-                    }
-                });
+                        if let Err(e) = process_gz_file(
+                            &gz_file,
+                            &mut writers.map_writer,
+                            &mut writers.fna_writer,
+                            &taxid,
+                        ) {
+                            eprintln!("process_gz_file error: {}", e);
+                        } else {
+                            is_empty.store(false, Ordering::Relaxed);
+                        }
+                    },
+                );
             }
         }
     }

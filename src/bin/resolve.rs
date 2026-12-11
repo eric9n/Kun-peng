@@ -1,48 +1,100 @@
 use clap::Parser;
-use kun_peng::classify::process_hitgroup;
+use kun_peng::classify::classify_and_write_hit_string;
 use kun_peng::compact_hash::{HashConfig, Row};
-use kun_peng::readcounts::{TaxonCounters, TaxonCountersDash};
+use kun_peng::readcounts::TaxonCounters;
 use kun_peng::report::report_kraken_style;
 use kun_peng::taxonomy::Taxonomy;
 use kun_peng::utils::{find_and_trans_bin_files, find_and_trans_files, open_file};
-use kun_peng::HitGroup;
-// use rayon::prelude::*;
-use seqkmer::{buffer_map_parallel, trim_pair_info, OptionPair};
+use rayon::prelude::*;
+use seqkmer::{trim_pair_info, OptionPair};
 use std::collections::HashMap;
+use std::fmt::Write as FmtWrite;
 use std::fs::{create_dir_all, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Result, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+struct SeqMeta {
+    dna_id: String,
+    seq_size: String,
+    kmer_count1: usize,
+    kmer_count2: Option<usize>,
+}
+
+/// Dense `Vec`-backed lookup table for `sample_id_*.map` (eliminates SipHash HashMap overhead
+/// for 100k–10M sequential read IDs).
+struct DenseSeqMap {
+    items: Vec<Option<SeqMeta>>,
+    count: usize,
+}
+
+impl DenseSeqMap {
+    #[inline]
+    fn get(&self, id: u32) -> Option<&SeqMeta> {
+        self.items.get(id as usize).and_then(|o| o.as_ref())
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.count
+    }
+}
+
+fn read_id_to_seq_map_dense<P: AsRef<Path>>(filename: P) -> Result<DenseSeqMap> {
+    let file = open_file(filename)?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut items: Vec<Option<SeqMeta>> = Vec::new();
+    let mut count = 0usize;
+    let mut line = String::with_capacity(256);
+
+    while reader.read_line(&mut line)? != 0 {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            let mut parts = trimmed.splitn(4, '\t');
+            if let (Some(p0), Some(p1), Some(p2), Some(p3)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                if let Ok(id) = p0.parse::<usize>() {
+                    let mut count_parts = p3.split('|');
+                    if let Some(c1_str) = count_parts.next() {
+                        if let Ok(kmer_count1) = c1_str.parse::<usize>() {
+                            let kmer_count2 = count_parts
+                                .next()
+                                .and_then(|s| s.parse::<usize>().ok());
+                            if id >= items.len() {
+                                items.resize_with(id + 1, || None);
+                            }
+                            if items[id].is_none() {
+                                count += 1;
+                            }
+                            items[id] = Some(SeqMeta {
+                                dna_id: trim_pair_info(p1).to_string(),
+                                seq_size: p2.to_string(),
+                                kmer_count1,
+                                kmer_count2,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        line.clear();
+    }
+
+    Ok(DenseSeqMap { items, count })
+}
+
+#[allow(dead_code)]
 pub fn read_id_to_seq_map<P: AsRef<Path>>(
     filename: P,
 ) -> Result<HashMap<u32, (String, String, usize, Option<usize>)>> {
-    let file = open_file(filename)?;
-    let reader = BufReader::new(file);
-    let mut id_map = HashMap::new();
-
-    reader.lines().for_each(|line| {
-        let line = line.expect("Could not read line");
-        let parts: Vec<&str> = line.trim().splitn(4, '\t').collect();
-        if parts.len() >= 4 {
-            // 解析序号为u32类型的键
-            if let Ok(id) = parts[0].parse::<u32>() {
-                // 第二列是序列标识符，直接作为字符串
-                let seq_id = parts[1].to_string();
-                let seq_size = parts[2].to_string();
-                let count_parts: Vec<&str> = parts[3].split('|').collect();
-                let kmer_count1 = count_parts[0].parse::<usize>().unwrap();
-                let kmer_count2 = if count_parts.len() > 1 {
-                    count_parts[1].parse::<usize>().map_or(None, |i| Some(i))
-                } else {
-                    None
-                };
-                id_map.insert(id, (seq_id, seq_size, kmer_count1, kmer_count2));
-            }
+    let dense = read_id_to_seq_map_dense(filename)?;
+    let mut id_map = HashMap::with_capacity(dense.len());
+    for (id, meta_opt) in dense.items.into_iter().enumerate() {
+        if let Some(m) = meta_opt {
+            id_map.insert(id as u32, (m.dna_id, m.seq_size, m.kmer_count1, m.kmer_count2));
         }
-    });
-
+    }
     Ok(id_map)
 }
 
@@ -99,92 +151,158 @@ pub struct Args {
     pub minimum_hit_groups: usize,
 }
 
-fn read_rows_from_file<P: AsRef<Path>>(file_path: P) -> io::Result<HashMap<u32, Vec<Row>>> {
-    let file = File::open(file_path)?;
-    let mut reader = BufReader::new(file);
-    let mut buffer = [0u8; std::mem::size_of::<Row>()]; // 确保buffer的大小与Row结构体的大小一致
-    let mut map: HashMap<u32, Vec<Row>> = HashMap::new();
-
-    while reader.read_exact(&mut buffer).is_ok() {
-        let row: Row = unsafe { std::mem::transmute(buffer) }; // 将读取的字节直接转换为Row结构体
-        map.entry(row.seq_id).or_default().push(row); // 插入到HashMap中
+/// Read an entire `.bin` shard directly into a contiguous `Vec<Row>` without any per-read
+/// `HashMap` or `Vec<Row>` heap allocations.
+fn read_rows_vec_from_file<P: AsRef<Path>>(file_path: P) -> io::Result<Vec<Row>> {
+    let mut file = File::open(file_path)?;
+    let file_len = file.metadata()?.len() as usize;
+    let row_size = std::mem::size_of::<Row>();
+    let num_rows = file_len / row_size;
+    if num_rows == 0 {
+        return Ok(Vec::new());
     }
 
-    Ok(map)
+    let mut rows = vec![Row::new(0, 0, 0); num_rows];
+    let byte_slice = unsafe {
+        std::slice::from_raw_parts_mut(rows.as_mut_ptr() as *mut u8, num_rows * row_size)
+    };
+    file.read_exact(byte_slice)?;
+    Ok(rows)
 }
 
-fn process_batch<P: AsRef<Path>>(
+fn process_batch<P: AsRef<Path> + Sync>(
     sample_files: &Vec<P>,
     args: &Args,
     taxonomy: &Taxonomy,
-    id_map: &HashMap<u32, (String, String, usize, Option<usize>)>,
+    id_map: &DenseSeqMap,
     writer: &mut Box<dyn Write + Send>,
     value_mask: usize,
-) -> Result<(TaxonCountersDash, usize)> {
+) -> Result<(TaxonCounters, usize)> {
     let confidence_threshold = args.confidence_threshold;
     let minimum_hit_groups = args.minimum_hit_groups;
+    let report_kmer_data = args.report_kmer_data;
 
-    let classify_counter = AtomicUsize::new(0);
-    let cur_taxon_counts = TaxonCountersDash::new();
+    let mut total_classified: usize = 0;
+    let mut sample_taxon_counts = TaxonCounters::new();
 
-    for sample_file in sample_files {
-        let hit_counts: HashMap<u32, Vec<Row>> = read_rows_from_file(sample_file)?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(args.num_threads.max(1))
+        .build()
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
-        buffer_map_parallel(
-            &hit_counts,
-            args.num_threads,
-            |(k, rows)| {
-                if let Some(item) = id_map.get(&k) {
-                    let mut rows = rows.to_owned();
-                    rows.sort_unstable();
-
-                    let dna_id = trim_pair_info(&item.0);
-                    let range =
-                        OptionPair::from(((0, item.2), item.3.map(|size| (item.2, size + item.2))));
-                    let hits = HitGroup::new(rows, range);
-
-                    let hit_data = process_hitgroup(
-                        &hits,
-                        taxonomy,
-                        &classify_counter,
-                        hits.required_score(confidence_threshold),
-                        minimum_hit_groups,
-                        value_mask,
-                    );
-
-                    hit_data.3.iter().for_each(|(key, value)| {
-                        cur_taxon_counts
-                            .entry(*key)
-                            .or_default()
-                            .merge(value)
-                            .unwrap();
-                    });
-
-                    // 使用锁来同步写入
-                    let output_line = format!(
-                        "{}\t{}\t{}\t{}\t{}\n",
-                        hit_data.0, dna_id, hit_data.1, item.1, hit_data.2
-                    );
-                    Some(output_line)
-                } else {
-                    eprintln!("can't find {} in sample_id map file", k);
-                    None
+    // Each `.bin` file contains a disjoint partition of `seq_id` (`seq_id % batch_size`),
+    // so we can read, sort-by-(seq_id, kmer_id), and classify all `.bin` files in parallel!
+    let per_file_results: Vec<io::Result<(String, TaxonCounters, usize)>> = pool.install(|| {
+        sample_files
+            .par_iter()
+            .map(|sample_file| {
+                let mut rows = read_rows_vec_from_file(sample_file)?;
+                if rows.is_empty() {
+                    return Ok((String::new(), TaxonCounters::new(), 0));
                 }
-            },
-            |result| {
-                while let Some(output) = result.next() {
-                    if let Some(res) = output.unwrap() {
-                        writer
-                            .write_all(res.as_bytes())
-                            .expect("write output content error");
+
+                // One contiguous sort groups all hits by `seq_id` AND sorts each read's hits by `kmer_id`
+                rows.par_sort_unstable_by_key(|r| ((r.seq_id as u64) << 32) | (r.kmer_id as u64));
+
+                // Find contiguous `(start, end)` spans for each unique `seq_id`
+                let mut spans: Vec<(usize, usize)> = Vec::new();
+                let mut start = 0usize;
+                while start < rows.len() {
+                    let sid = rows[start].seq_id;
+                    let mut end = start + 1;
+                    while end < rows.len() && rows[end].seq_id == sid {
+                        end += 1;
+                    }
+                    spans.push((start, end));
+                    start = end;
+                }
+
+                // Process spans in parallel chunks with batch-local accumulators
+                let sub_results: Vec<(String, TaxonCounters, usize)> = spans
+                    .par_chunks(512)
+                    .map(|span_chunk| {
+                        let mut output_buf = String::with_capacity(span_chunk.len() * 64);
+                        let mut hit_buf = String::with_capacity(256);
+                        let mut counts: Vec<(u32, u64)> = Vec::with_capacity(16);
+                        let mut local_taxon_counts = TaxonCounters::new();
+                        let mut local_classified = 0usize;
+
+                        for &(s, e) in span_chunk {
+                            let read_rows = &rows[s..e];
+                            let k = read_rows[0].seq_id;
+                            if let Some(item) = id_map.get(k) {
+                                let range = OptionPair::from((
+                                    (0, item.kmer_count1),
+                                    item.kmer_count2
+                                        .map(|size| (item.kmer_count1, size + item.kmer_count1)),
+                                ));
+                                let (status, ext_call, classified) = classify_and_write_hit_string(
+                                    read_rows,
+                                    &range,
+                                    taxonomy,
+                                    confidence_threshold,
+                                    minimum_hit_groups,
+                                    value_mask,
+                                    report_kmer_data,
+                                    &mut counts,
+                                    &mut local_taxon_counts,
+                                    &mut hit_buf,
+                                );
+                                if classified {
+                                    local_classified += 1;
+                                }
+                                let _ = writeln!(
+                                    output_buf,
+                                    "{}\t{}\t{}\t{}\t{}",
+                                    status, item.dna_id, ext_call, item.seq_size, hit_buf
+                                );
+                            } else {
+                                eprintln!("can't find {} in sample_id map file", k);
+                            }
+                        }
+
+                        (output_buf, local_taxon_counts, local_classified)
+                    })
+                    .collect();
+
+                let total_out_bytes: usize = sub_results.iter().map(|r| r.0.len()).sum();
+                let mut merged_out = String::with_capacity(total_out_bytes);
+                let mut merged_counts = TaxonCounters::new();
+                let mut merged_classified = 0usize;
+                for (ob, lc, cl) in sub_results {
+                    merged_out.push_str(&ob);
+                    merged_classified += cl;
+                    for (key, value) in lc {
+                        merged_counts
+                            .entry(key)
+                            .or_default()
+                            .merge(&value)
+                            .unwrap();
                     }
                 }
-            },
-        )
-        .expect("failed");
-    }
 
-    Ok((cur_taxon_counts, classify_counter.load(Ordering::SeqCst)))
+                Ok((merged_out, merged_counts, merged_classified))
+            })
+            .collect()
+    });
+
+    for res in per_file_results {
+        let (output_buf, local_taxon_counts, local_classified) = res?;
+        if !output_buf.is_empty() {
+            writer.write_all(output_buf.as_bytes())?;
+        }
+        total_classified += local_classified;
+        for (key, value) in local_taxon_counts {
+            sample_taxon_counts
+                .entry(key)
+                .or_default()
+                .merge(&value)
+                .unwrap();
+        }
+    }
+    writer.flush()?;
+
+    Ok((sample_taxon_counts, total_classified))
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -212,18 +330,18 @@ pub fn run(args: Args) -> Result<()> {
     println!("resolve start...");
 
     for (i, sam_files) in &sample_files {
-        let sample_id_map = read_id_to_seq_map(&sample_id_files[i])?;
+        let sample_id_map = read_id_to_seq_map_dense(&sample_id_files[i])?;
 
         let thread_sequences = sample_id_map.len();
         let mut writer: Box<dyn Write + Send> = match &args.output_dir {
             Some(ref file_path) => {
                 let filename = file_path.join(format!("output_{}.txt", i));
                 let file = File::create(filename)?;
-                Box::new(BufWriter::new(file)) as Box<dyn Write + Send>
+                Box::new(BufWriter::with_capacity(64 * 1024, file)) as Box<dyn Write + Send>
             }
-            None => Box::new(BufWriter::new(io::stdout())) as Box<dyn Write + Send>,
+            None => Box::new(BufWriter::with_capacity(64 * 1024, io::stdout())) as Box<dyn Write + Send>,
         };
-        let (thread_taxon_counts, thread_classified) = process_batch::<PathBuf>(
+        let (sample_taxon_counts, thread_classified) = process_batch::<PathBuf>(
             sam_files,
             &args,
             &taxo,
@@ -232,24 +350,13 @@ pub fn run(args: Args) -> Result<()> {
             value_mask,
         )?;
 
-        let mut sample_taxon_counts: HashMap<
-            u64,
-            kun_peng::readcounts::ReadCounts<
-                hyperloglogplus::HyperLogLogPlus<u64, kun_peng::KBuildHasher>,
-            >,
-        > = HashMap::new();
-        thread_taxon_counts.iter().for_each(|entry| {
+        for (key, value) in &sample_taxon_counts {
             total_taxon_counts
-                .entry(*entry.key())
+                .entry(*key)
                 .or_default()
-                .merge(&entry.value())
+                .merge(value)
                 .unwrap();
-            sample_taxon_counts
-                .entry(*entry.key())
-                .or_default()
-                .merge(&entry.value())
-                .unwrap();
-        });
+        }
         if let Some(output) = &args.output_dir {
             let filename = output.join(format!("output_{}.kreport2", i));
             report_kraken_style(

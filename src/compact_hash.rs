@@ -8,6 +8,90 @@ use std::fs::OpenOptions;
 use std::io::{BufWriter, Read, Result, Write};
 use std::path::Path;
 
+/// Exact strength-reduction divider for `u64` (Granlund & Montgomery, Theorem 4.2).
+/// Replaces expensive 64-bit hardware division/modulo (20-40 cycles) with multiply-shift (2-3 cycles),
+/// producing bit-for-bit identical results to `n / d` and `n % d` for all `n: u64` and `d >= 1`.
+#[derive(Clone, Copy, Debug)]
+pub struct FastDivider {
+    divisor: u64,
+    magic: u64,
+    shift: u32,
+    is_pow2: bool,
+}
+
+impl FastDivider {
+    pub fn new(divisor: u64) -> Self {
+        assert!(divisor > 0, "FastDivider divisor must be > 0");
+        if divisor.is_power_of_two() {
+            return Self {
+                divisor,
+                magic: 0,
+                shift: divisor.trailing_zeros(),
+                is_pow2: true,
+            };
+        }
+        let l = 64 - (divisor - 1).leading_zeros();
+        // m' = ceil(2^(64 + l) / d) - 2^64 = floor((2^64 * (2^l - d) - 1) / d) + 1
+        // Valid for all 1 <= l <= 64 without overflowing u128.
+        let diff = (1u128 << l) - (divisor as u128);
+        let magic = (((diff << 64) - 1) / (divisor as u128) + 1) as u64;
+        Self {
+            divisor,
+            magic,
+            shift: l - 1,
+            is_pow2: false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn div(&self, n: u64) -> u64 {
+        if self.is_pow2 {
+            return n >> self.shift;
+        }
+        let t1 = ((self.magic as u128 * n as u128) >> 64) as u64;
+        (t1 + ((n - t1) >> 1)) >> self.shift
+    }
+
+    #[inline(always)]
+    pub fn rem(&self, n: u64) -> u64 {
+        if self.is_pow2 {
+            return n & (self.divisor - 1);
+        }
+        let q = self.div(n);
+        n - q * self.divisor
+    }
+
+    #[inline(always)]
+    pub fn div_rem(&self, n: u64) -> (u64, u64) {
+        if self.is_pow2 {
+            return (n >> self.shift, n & (self.divisor - 1));
+        }
+        let q = self.div(n);
+        (q, n - q * self.divisor)
+    }
+}
+
+/// Issue a non-faulting read prefetch hint for `ptr` into L1/L2 cache.
+#[inline(always)]
+pub fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{ptr}]",
+            ptr = in(reg) ptr,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = ptr;
+    }
+}
+
 /// Trait for compact hash operations
 pub trait Compact: Default + PartialEq + Clone + Copy + Eq + Sized + Send + Sync + Debug {
     /// Creates a compacted value from a hash key
@@ -96,56 +180,70 @@ pub trait Compact: Default + PartialEq + Clone + Copy + Eq + Sized + Send + Sync
 }
 
 impl Compact for u32 {
+    #[inline(always)]
     fn hash_value(hash_key: u64, value_bits: usize, value: u32) -> u32 {
         Self::compacted(hash_key, value_bits) << value_bits | value
     }
+    #[inline(always)]
     fn compacted(value: u64, value_bits: usize) -> u32 {
         (value >> (32 + value_bits)) as u32
     }
 
+    #[inline(always)]
     fn left(&self, value_bits: usize) -> u32 {
         *self >> value_bits
     }
 
+    #[inline(always)]
     fn right(&self, value_mask: usize) -> u32 {
         *self & value_mask as u32
     }
+    #[inline(always)]
     fn combined(left: Self, right: Self, value_bits: usize) -> Self {
         left << value_bits | right
     }
 
+    #[inline(always)]
     fn to_u32(&self) -> u32 {
         *self
     }
+    #[inline(always)]
     fn from_u32(value: u32) -> Self {
         value
     }
 }
 
 impl Compact for u64 {
+    #[inline(always)]
     fn hash_value(hash_key: u64, value_bits: usize, value: u64) -> u64 {
         Self::compacted(hash_key, value_bits) << (32 + value_bits) | value
     }
+    #[inline(always)]
     fn compacted(value: u64, value_bits: usize) -> u64 {
         (value >> (32 + value_bits)) as u64
     }
 
+    #[inline(always)]
     fn left(&self, value_bits: usize) -> u64 {
         *self >> (32 + value_bits)
     }
 
+    #[inline(always)]
     fn right(&self, value_mask: usize) -> u64 {
         let mask: u64 = ((value_mask as u64) << 32) | 0xFFFFFFFF;
         mask & *self
     }
 
+    #[inline(always)]
     fn combined(left: Self, right: Self, value_bits: usize) -> Self {
         left << (32 + value_bits) | right
     }
 
+    #[inline(always)]
     fn to_u32(&self) -> u32 {
         *self as u32
     }
+    #[inline(always)]
     fn from_u32(value: u32) -> Self {
         value as u64
     }
@@ -288,6 +386,7 @@ pub struct HashConfig {
     pub hash_capacity: usize,
     // Database version (0 is converted from Kraken 2 database)
     pub version: usize,
+    cap_div: FastDivider,
 }
 
 // Manually implement Debug trait for HashConfig
@@ -326,6 +425,7 @@ impl HashConfig {
         hash_capacity: usize,
     ) -> Self {
         let value_mask = (1 << value_bits) - 1;
+        let cap_div = FastDivider::new((capacity as u64).max(1));
         Self {
             capacity,
             value_bits,
@@ -334,6 +434,7 @@ impl HashConfig {
             partition,
             hash_capacity,
             version,
+            cap_div,
         }
     }
 
@@ -396,19 +497,23 @@ impl HashConfig {
         self.value_bits
     }
 
+    #[inline(always)]
     pub fn index(&self, hash_key: u64) -> usize {
-        hash_key as usize % self.capacity
+        self.cap_div.rem(hash_key) as usize
     }
 
+    #[inline(always)]
     pub fn compact(&self, hash_key: u64) -> (usize, u32) {
         (self.index(hash_key), hash_key.left(self.value_bits) as u32)
     }
 
+    #[inline(always)]
     pub fn slot(&self, hash_key: u64, taxid: u32) -> Slot<u32> {
         let idx = self.index(hash_key);
         Slot::<u32>::new(idx, u32::hash_value(hash_key, self.value_bits, taxid))
     }
 
+    #[inline(always)]
     pub fn slot_u64(&self, hash_key: u64, seq_id: u64) -> Slot<u64> {
         let idx = self.index(hash_key);
         Slot::<u64>::new(idx, u64::hash_value(hash_key, self.value_bits, seq_id))
@@ -520,16 +625,8 @@ fn read_large_page_from_file<P: AsRef<Path>>(large_page: &mut Page, filename: P)
 
     let (index, capacity) = read_page_metadata(&mut file)?;
 
-    let current_len = large_page.data.capacity();
-
-    if capacity > current_len {
-        // If the capacity in the file is greater than the current page's capacity, extend the memory
-        large_page.data.resize(capacity, 0);
-    } else if capacity < current_len {
-        // If the capacity in the file is smaller than the current page's capacity, truncate and zero out the excess
-        large_page.data.truncate(capacity);
-        large_page.data.shrink_to_fit(); // Free up excess memory
-    }
+    // Reuse existing allocated buffer capacity across pages without shrink_to_fit churn
+    large_page.data.resize(capacity, 0);
 
     read_page_data(&mut file, &mut large_page.data)?;
 
@@ -601,6 +698,7 @@ impl Page {
         self.size = new_size;
     }
 
+    #[inline(always)]
     pub fn find_index(
         &self,
         index: usize,
@@ -608,26 +706,30 @@ impl Page {
         value_bits: usize,
         value_mask: usize,
     ) -> u32 {
-        let mut idx = index;
-        if idx >= self.size {
+        let len = self.size.min(self.data.len());
+        if index >= len {
             return 0;
         }
+        let data = &self.data[..len];
+        let mask = value_mask as u32;
+        let mut idx = index;
 
-        loop {
-            if let Some(cell) = self.data.get(idx) {
-                if cell.right(value_mask) == 0 || cell.left(value_bits) == compacted_key {
-                    return cell.right(value_mask);
-                }
-
-                idx = idx + 1;
-                if idx >= self.size {
-                    break;
-                }
-            } else {
-                return 0;
+        while idx < len {
+            let cell = data[idx];
+            let val = cell & mask;
+            if val == 0 || (cell >> value_bits) == compacted_key {
+                return val;
             }
+            idx += 1;
         }
         0
+    }
+
+    #[inline(always)]
+    pub fn prefetch_index(&self, index: usize) {
+        if index < self.size && index < self.data.len() {
+            prefetch_read(unsafe { self.data.as_ptr().add(index) });
+        }
     }
 }
 
@@ -638,7 +740,7 @@ pub struct CHTable {
 }
 
 impl CHTable {
-    pub fn from_hash_files<P: AsRef<Path> + Debug>(
+    pub fn from_hash_files<P: AsRef<Path> + Debug + Sync>(
         config: HashConfig,
         hash_sorted_files: &Vec<P>,
     ) -> Result<CHTable> {
@@ -646,14 +748,16 @@ impl CHTable {
         Self::from_range(config, hash_sorted_files, 0, end)
     }
 
-    pub fn from_range<P: AsRef<Path> + Debug>(
+    pub fn from_range<P: AsRef<Path> + Debug + Sync>(
         config: HashConfig,
         hash_sorted_files: &Vec<P>,
         start: usize,
         end: usize,
     ) -> Result<CHTable> {
-        let mut pages = vec![Page::default(); start];
         let parition = hash_sorted_files.len();
+        let mut pages = vec![Page::default(); start];
+        pages.reserve(end.saturating_sub(start));
+        // Load sequentially to avoid multi-arena jemalloc RSS spikes during page+merge allocation
         for i in start..end {
             let mut hash_file = &hash_sorted_files[i];
             let mut page = read_page_from_file(&hash_file)?;
@@ -673,6 +777,7 @@ impl CHTable {
         Ok(chtm)
     }
 
+    #[inline(always)]
     pub fn get_from_page(&self, indx: usize, compacted: u32, page_index: usize) -> u32 {
         if let Some(page) = self.pages.get(page_index) {
             page.find_index(
@@ -683,6 +788,13 @@ impl CHTable {
             )
         } else {
             0
+        }
+    }
+
+    #[inline(always)]
+    pub fn prefetch_page_index(&self, indx: usize, page_index: usize) {
+        if let Some(page) = self.pages.get(page_index) {
+            page.prefetch_index(indx);
         }
     }
 }

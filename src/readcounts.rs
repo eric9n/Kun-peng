@@ -4,7 +4,6 @@ use hyperloglogplus::{HyperLogLog, HyperLogLogPlus};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 type TaxId = u32;
 pub const TAXID_MAX: TaxId = TaxId::MAX;
@@ -21,6 +20,7 @@ impl fmt::Display for UnionError {
 
 pub trait Unionable {
     type Error;
+    fn new_empty() -> Self;
     fn union(&mut self, other: &Self) -> Result<(), Self::Error>;
     fn distinct_count(&mut self) -> usize;
     fn add_kmer(&mut self, kmer: u64);
@@ -28,10 +28,13 @@ pub trait Unionable {
 
 impl<B> Unionable for HyperLogLogPlus<u64, B>
 where
-    // H: Hash + ?Sized,
-    B: BuildHasher,
+    B: BuildHasher + Default,
 {
     type Error = UnionError;
+
+    fn new_empty() -> Self {
+        HyperLogLogPlus::new(16, B::default()).unwrap()
+    }
 
     fn union(&mut self, other: &Self) -> Result<(), Self::Error> {
         self.merge(other).map_err(|_| UnionError)
@@ -48,6 +51,10 @@ where
 
 impl Unionable for HashSet<u64> {
     type Error = UnionError;
+
+    fn new_empty() -> Self {
+        HashSet::new()
+    }
 
     fn union(&mut self, other: &Self) -> Result<(), Self::Error> {
         self.extend(other.iter().cloned());
@@ -68,9 +75,9 @@ pub struct ReadCounts<T>
 where
     T: Unionable,
 {
-    n_reads: AtomicU64,
-    n_kmers: AtomicU64,
-    kmers: T,
+    n_reads: u64,
+    n_kmers: u64,
+    kmers: Option<T>,
 }
 
 impl<T> ReadCounts<T>
@@ -79,39 +86,66 @@ where
 {
     pub fn with_capacity(kmers: T, n_reads: u64, n_kmers: u64) -> Self {
         ReadCounts {
-            n_reads: AtomicU64::new(n_reads),
-            n_kmers: AtomicU64::new(n_kmers),
-            kmers, // kmers: T::with_capacity(n_kmers as usize),
+            n_reads,
+            n_kmers,
+            kmers: Some(kmers),
         }
     }
 
+    #[inline]
+    pub fn without_kmers(n_reads: u64, n_kmers: u64) -> Self {
+        ReadCounts {
+            n_reads,
+            n_kmers,
+            kmers: None,
+        }
+    }
+
+    #[inline]
     pub fn read_count(&self) -> u64 {
-        self.n_reads.load(Ordering::SeqCst)
+        self.n_reads
     }
 
+    #[inline]
     pub fn increment_read_count(&mut self) {
-        self.n_reads.fetch_add(1, Ordering::SeqCst);
+        self.n_reads += 1;
     }
 
+    #[inline]
     pub fn kmer_count(&self) -> u64 {
-        self.n_kmers.load(Ordering::SeqCst)
+        self.n_kmers
+    }
+
+    #[inline]
+    pub fn increment_kmer_count(&mut self) {
+        self.n_kmers += 1;
     }
 
     pub fn distinct_kmer_count(&mut self) -> usize {
-        self.kmers.distinct_count()
+        match self.kmers.as_mut() {
+            Some(k) => k.distinct_count(),
+            None => 0,
+        }
     }
 
+    #[inline]
     pub fn add_kmer(&mut self, kmer: u64) {
-        self.n_kmers.fetch_add(1, Ordering::SeqCst);
-        self.kmers.add_kmer(kmer);
+        self.n_kmers += 1;
+        self.kmers
+            .get_or_insert_with(T::new_empty)
+            .add_kmer(kmer);
     }
 
     pub fn merge(&mut self, other: &ReadCounts<T>) -> Result<(), UnionError> {
-        self.n_reads.fetch_add(other.read_count(), Ordering::SeqCst);
-        self.n_kmers.fetch_add(other.kmer_count(), Ordering::SeqCst);
-        // self.n_reads += other.n_reads;
-        // self.n_kmers += other.n_kmers;
-        self.kmers.union(&other.kmers).map_err(|_| UnionError)
+        self.n_reads += other.n_reads;
+        self.n_kmers += other.n_kmers;
+        if let Some(other_kmers) = &other.kmers {
+            self.kmers
+                .get_or_insert_with(T::new_empty)
+                .union(other_kmers)
+                .map_err(|_| UnionError)?;
+        }
+        Ok(())
     }
 }
 
@@ -120,9 +154,9 @@ pub type ReadCounter = ReadCounts<HashSet<u64>>;
 
 #[cfg(feature = "exact_counting")]
 impl Default for ReadCounter {
+    #[inline]
     fn default() -> Self {
-        let kmers: HashSet<u64> = HashSet::new();
-        ReadCounts::new(kmers)
+        ReadCounts::without_kmers(0, 0)
     }
 }
 
@@ -131,19 +165,17 @@ pub type ReadCounter = ReadCounts<HyperLogLogPlus<u64, KBuildHasher>>;
 
 #[cfg(not(feature = "exact_counting"))]
 impl Default for ReadCounter {
+    #[inline]
     fn default() -> Self {
-        let kmers: HyperLogLogPlus<u64, KBuildHasher> =
-            HyperLogLogPlus::new(16, KBuildHasher::default()).unwrap();
-        ReadCounts::with_capacity(kmers, 0, 0)
+        ReadCounts::without_kmers(0, 0)
     }
 }
 
 #[cfg(not(feature = "exact_counting"))]
 impl ReadCounter {
+    #[inline]
     pub fn new(n_reads: u64, n_kmers: u64) -> Self {
-        let kmers: HyperLogLogPlus<u64, KBuildHasher> =
-            HyperLogLogPlus::new(16, KBuildHasher::default()).unwrap();
-        ReadCounts::with_capacity(kmers, n_reads, n_kmers)
+        ReadCounts::without_kmers(n_reads, n_kmers)
     }
 }
 

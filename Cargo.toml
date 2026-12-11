@@ -1,6 +1,6 @@
 [package]
 name = "kun_peng"
-version = "0.7.13"
+version = "0.8.0"
 edition = "2021"
 authors = ["eric9n@gmail.com"]
 description = "Kun-peng: an ultra-fast, low-memory footprint and accurate taxonomy classifier for all"
@@ -19,7 +19,7 @@ double_hashing = []
 exact_counting = []
 
 [dependencies]
-seqkmer = "0.1.5"
+seqkmer = "0.2.0"
 clap = { version = "4.4.10", features = ["derive"] }
 hyperloglogplus = { version = "0.4.1", features = ["const-loop"] }
 seahash = "4.1.0"
@@ -46,8 +46,8 @@ farmhash = { version = "1.1.5" }
 
 [profile.release]
 lto = true
-opt-level = "s"          # 或者 "z"
+opt-level = 3
 debug-assertions = false
-# panic = 'abort'
+panic = 'abort'
 codegen-units = 1 # Compile crates one after another so the compiler can optimize better
 strip = true      # Remove debug symbols

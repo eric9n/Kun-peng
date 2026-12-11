@@ -1,18 +1,17 @@
 use clap::Parser;
-use kun_peng::compact_hash::{HashConfig, Slot};
+use kun_peng::compact_hash::{FastDivider, HashConfig, Slot};
 use kun_peng::utils::{
     create_partition_files, create_partition_writers, create_sample_file, get_file_limit,
     get_lastest_file_index, set_fd_limit,
 };
 use kun_peng::IndexOptions;
-use seqkmer::{read_parallel, FastxReader, Meros, MinimizerIterator, OptionPair, Reader};
+use seqkmer::{read_parallel_ref, FastxReader, Meros, MinimizerIterator, OptionPair, Reader};
+use std::fmt::Write as FmtWrite;
 use std::fs;
-use std::io::{BufWriter, Write};
-use std::io::{Error, ErrorKind, Result};
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Error, ErrorKind, Result, Write};
 use std::path::PathBuf;
 use std::time::Instant;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 
 /// Command line arguments for the splitr program.
 ///
@@ -146,37 +145,50 @@ fn init_chunk_writers(
     writers
 }
 
-/// 处理record
+/// 处理record，直接按分区预分桶写入
 fn process_record(
-    k2_slot_list: &mut Vec<(usize, Slot<u64>)>,
+    buckets: &mut [Vec<Slot<u64>>],
     marker: &mut MinimizerIterator,
     hash_config: &HashConfig,
-    chunk_size: usize,
+    chunk_div: &FastDivider,
     seq_id: u64,
     idx_bits: usize,
-) {
-    let offset = k2_slot_list.len();
+    offset: usize,
+) -> usize {
+    let mut count = 0usize;
     for (sort, hash_key) in marker {
         let mut slot = hash_config.slot_u64(hash_key, seq_id);
         let seq_sort = sort + offset;
-        let partition_index = slot.idx / chunk_size;
+        let (partition_index, rem) = chunk_div.div_rem(slot.idx as u64);
 
-        slot.idx = seq_sort << idx_bits | (slot.idx % chunk_size);
-        k2_slot_list.push((partition_index, slot));
+        slot.idx = (seq_sort << idx_bits) | (rem as usize);
+        if let Some(bucket) = buckets.get_mut(partition_index as usize) {
+            bucket.push(slot);
+        }
+        count += 1;
     }
+    offset + count
 }
 
 fn write_data_to_file(
     k2_map: String,
-    k2_slot_list: Vec<(usize, Slot<u64>)>,
+    buckets: Vec<Vec<Slot<u64>>>,
     writers: &mut Vec<BufWriter<fs::File>>,
     slot_size: usize,
     sample_writer: &mut BufWriter<fs::File>,
 ) {
-    for slot in k2_slot_list {
-        let partition_index = slot.0;
+    for (partition_index, bucket) in buckets.into_iter().enumerate() {
+        if bucket.is_empty() {
+            continue;
+        }
         if let Some(writer) = writers.get_mut(partition_index) {
-            writer.write_all(slot.1.as_slice(slot_size)).unwrap();
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    bucket.as_ptr() as *const u8,
+                    bucket.len() * slot_size,
+                )
+            };
+            writer.write_all(bytes).unwrap();
         }
     }
 
@@ -196,47 +208,68 @@ where
     R: Reader,
 {
     let chunk_size = hash_config.hash_capacity;
+    let chunk_div = FastDivider::new(chunk_size as u64);
+    let partition = hash_config.partition;
     let idx_bits = ((chunk_size as f64).log2().ceil() as usize).max(1);
     let slot_size = std::mem::size_of::<Slot<u64>>();
 
-    read_parallel(
+    read_parallel_ref(
         reader,
         args.num_threads as usize,
         &meros,
         |seqs| {
-            let mut buffer = String::new();
-            let mut k2_slot_list = Vec::new();
+            let mut buffer = String::with_capacity(seqs.len() * 48);
+            let mut buckets: Vec<Vec<Slot<u64>>> = (0..partition).map(|_| Vec::new()).collect();
             for seq in seqs {
-                let mut init: Vec<(usize, Slot<u64>)> = Vec::new();
                 let header = &seq.header;
                 let index = header.reads_index;
                 let dna_id = header.id.trim();
                 let seq_id = (file_index << 32 | index) as u64;
 
+                let mut offset = 0usize;
                 seq.body.apply_mut(|m_iter| {
-                    process_record(
-                        &mut init,
+                    offset = process_record(
+                        &mut buckets,
                         m_iter,
                         &hash_config,
-                        chunk_size,
+                        &chunk_div,
                         seq_id,
                         idx_bits,
+                        offset,
                     );
                 });
-                k2_slot_list.extend_from_slice(&init);
 
-                let size_str = seq.fmt_size();
-                let seq_size_str = seq.fmt_seq_size();
-                buffer.push_str(
-                    format!("{}\t{}\t{}\t{}\n", index, dna_id, seq_size_str, size_str).as_str(),
-                );
+                match &seq.body {
+                    OptionPair::Single(m_iter) => {
+                        let _ = writeln!(
+                            buffer,
+                            "{}\t{}\t{}\t{}",
+                            index,
+                            dna_id,
+                            m_iter.seq_size(),
+                            m_iter.size
+                        );
+                    }
+                    OptionPair::Pair(m_iter1, m_iter2) => {
+                        let _ = writeln!(
+                            buffer,
+                            "{}\t{}\t{}|{}\t{}|{}",
+                            index,
+                            dna_id,
+                            m_iter1.seq_size(),
+                            m_iter2.seq_size(),
+                            m_iter1.size,
+                            m_iter2.size
+                        );
+                    }
+                }
             }
-            (buffer, k2_slot_list)
+            (buffer, buckets)
         },
         |dataset| {
             while let Some(data) = dataset.next() {
-                let (buffer, k2_slot_list) = data.unwrap();
-                write_data_to_file(buffer, k2_slot_list, writers, slot_size, sample_writer);
+                let (buffer, buckets) = data.unwrap();
+                write_data_to_file(buffer, buckets, writers, slot_size, sample_writer);
             }
         },
     )

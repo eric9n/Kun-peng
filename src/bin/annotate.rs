@@ -1,7 +1,7 @@
 use clap::Parser;
 use kun_peng::compact_hash::{read_next_page, Compact, HashConfig, Page, Row, Slot};
 use kun_peng::utils::{find_and_sort_files, open_file};
-use seqkmer::buffer_read_parallel;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Result, Write};
@@ -108,7 +108,7 @@ fn write_to_file(
             .append(true)
             .open(&file_path)
             .expect("failed to open file");
-        BufWriter::new(file)
+        BufWriter::with_capacity(64 * 1024, file)
     });
 
     writer.write_all(bytes)?;
@@ -116,10 +116,15 @@ fn write_to_file(
     Ok(())
 }
 
+const MAX_OPEN_WRITERS: usize = 64;
+
 fn clean_up_writers(
     writers: &mut HashMap<(u64, u32), BufWriter<File>>,
     current_file_index: u64,
 ) -> io::Result<()> {
+    if writers.len() < MAX_OPEN_WRITERS {
+        return Ok(());
+    }
     let keys_to_remove: Vec<(u64, u32)> = writers
         .keys()
         .cloned()
@@ -140,14 +145,15 @@ fn process_batch<R>(
     hash_config: &HashConfig,
     page: &Page,
     chunk_dir: PathBuf,
-    buffer_size: usize,
     bin_threads: u32,
-    // page_index: usize,
     num_threads: usize,
+    pool: &rayon::ThreadPool,
+    raw_buf: &mut Vec<u8>,
 ) -> std::io::Result<()>
 where
     R: Read + Send,
 {
+    let slot_size = std::mem::size_of::<Slot<u64>>();
     let row_size = std::mem::size_of::<Row>();
     let mut writers: HashMap<(u64, u32), BufWriter<File>> = HashMap::new();
     let mut current_file_index: Option<u64> = None;
@@ -156,59 +162,148 @@ where
     let value_bits = hash_config.get_value_bits();
     let idx_mask = hash_config.get_idx_mask();
     let idx_bits = hash_config.get_idx_bits();
+    let bin_threads_usize = bin_threads as usize;
+    let is_pow2_bins = bin_threads.is_power_of_two();
+    let bin_mask = bin_threads - 1;
 
-    buffer_read_parallel(
-        reader,
-        num_threads,
-        buffer_size,
-        |dataset: Vec<Slot<u64>>| {
-            let mut results: HashMap<(u64, u32), Vec<u8>> = HashMap::new();
-            for slot in dataset {
-                let indx = slot.idx & idx_mask;
-                let compacted = slot.value.left(value_bits) as u32;
-                // let taxid = chtm.get_from_page(indx, compacted, page_index);
-                let taxid = page.find_index(indx, compacted, value_bits, value_mask);
+    let mut leftover = 0usize;
 
-                if taxid > 0 {
-                    let kmer_id = slot.idx >> idx_bits;
-                    let file_index = slot.value.right(value_mask) >> 32;
-                    let seq_id = slot.get_seq_id() as u32;
-                    let left = slot.value.left(value_bits) as u32;
-                    let high = u32::combined(left, taxid, value_bits);
-                    let row = Row::new(high, seq_id, kmer_id as u32);
-                    let value_bytes = row.as_slice(row_size);
-                    let seq_id_mod = seq_id % bin_threads;
-
-                    results
-                        .entry((file_index, seq_id_mod))
-                        .or_insert_with(Vec::new)
-                        .extend(value_bytes);
-                }
+    loop {
+        // Fill raw_buf as much as possible in one slab read
+        let mut total = leftover;
+        while total < raw_buf.len() {
+            let n = reader.read(&mut raw_buf[total..])?;
+            if n == 0 {
+                break;
             }
-            results
-        },
-        |result| {
-            while let Some(data) = result.next() {
-                let res = data.unwrap();
-                let mut file_keys: Vec<_> = res.keys().cloned().collect();
-                file_keys.sort_unstable(); // 对 (file_index, seq_id_mod) 进行排序
+            total += n;
+        }
+        if total < slot_size {
+            break;
+        }
 
-                for (file_index, seq_id_mod) in file_keys {
-                    if let Some(bytes) = res.get(&(file_index, seq_id_mod)) {
-                        // 如果当前处理的 file_index 改变了，清理非当前的 writers
-                        if current_file_index != Some(file_index) {
-                            clean_up_writers(&mut writers, file_index).expect("clean writer");
-                            current_file_index = Some(file_index);
+        let num_slots = total / slot_size;
+        let consumed = num_slots * slot_size;
+        let slots: &[Slot<u64>] =
+            unsafe { std::slice::from_raw_parts(raw_buf.as_ptr() as *const Slot<u64>, num_slots) };
+
+        // Split slab into balanced chunks across all worker threads (even when slab < 48MB!)
+        let target_chunks = (num_threads.max(1) * 4).max(1);
+        let sub_chunk_len = (num_slots / target_chunks).clamp(4096, 65_536);
+
+        // Each worker uses a cached fast-path for the active file_index -> direct Vec<Vec<Row>>
+        // indexed by seq_id_mod, avoiding SipHash HashMap lookups on every hit k-mer!
+        let chunk_results: Vec<HashMap<u64, Vec<Vec<Row>>>> = pool.install(|| {
+            slots
+                .par_chunks(sub_chunk_len)
+                .map(|chunk| {
+                    const PREFETCH_DIST: usize = 8;
+                    let mut map: HashMap<u64, Vec<Vec<Row>>> = HashMap::new();
+                    let mut cached_file_index: Option<u64> = None;
+                    let mut cached_buckets: Vec<Vec<Row>> = Vec::new();
+
+                    let len = chunk.len();
+                    for i in 0..len {
+                        if i + PREFETCH_DIST < len {
+                            let next_idx = chunk[i + PREFETCH_DIST].idx & idx_mask;
+                            page.prefetch_index(next_idx);
                         }
+                        let slot = &chunk[i];
+                        let indx = slot.idx & idx_mask;
+                        let compacted = slot.value.left(value_bits) as u32;
+                        let taxid = page.find_index(indx, compacted, value_bits, value_mask);
 
-                        write_to_file(file_index, seq_id_mod, bytes, &mut writers, &chunk_dir)
-                            .expect("write to file error");
+                        if taxid > 0 {
+                            let kmer_id = slot.idx >> idx_bits;
+                            let file_index = slot.value.right(value_mask) >> 32;
+                            let seq_id = slot.get_seq_id();
+                            let high = u32::combined(compacted, taxid, value_bits);
+                            let row = Row::new(high, seq_id, kmer_id as u32);
+                            let seq_id_mod = if is_pow2_bins {
+                                (seq_id & bin_mask) as usize
+                            } else {
+                                (seq_id % bin_threads) as usize
+                            };
+
+                            if cached_file_index != Some(file_index) {
+                                if let Some(prev_fi) = cached_file_index {
+                                    let entry = map.entry(prev_fi).or_insert_with(|| {
+                                        (0..bin_threads_usize).map(|_| Vec::new()).collect()
+                                    });
+                                    for (dst, src) in entry.iter_mut().zip(cached_buckets.iter_mut()) {
+                                        if dst.is_empty() {
+                                            std::mem::swap(dst, src);
+                                        } else {
+                                            dst.extend_from_slice(src);
+                                            src.clear();
+                                        }
+                                    }
+                                }
+                                cached_file_index = Some(file_index);
+                                if cached_buckets.is_empty() {
+                                    cached_buckets =
+                                        (0..bin_threads_usize).map(|_| Vec::new()).collect();
+                                }
+                            }
+                            cached_buckets[seq_id_mod].push(row);
+                        }
+                    }
+
+                    if let Some(prev_fi) = cached_file_index {
+                        let entry = map.entry(prev_fi).or_insert_with(|| {
+                            (0..bin_threads_usize).map(|_| Vec::new()).collect()
+                        });
+                        for (dst, src) in entry.iter_mut().zip(cached_buckets.into_iter()) {
+                            if dst.is_empty() {
+                                *dst = src;
+                            } else {
+                                dst.extend_from_slice(&src);
+                            }
+                        }
+                    }
+
+                    map
+                })
+                .collect()
+        });
+
+        for res in chunk_results {
+            let mut file_keys: Vec<u64> = res.keys().cloned().collect();
+            file_keys.sort_unstable();
+
+            for file_index in file_keys {
+                if let Some(buckets) = res.get(&file_index) {
+                    if current_file_index != Some(file_index) {
+                        clean_up_writers(&mut writers, file_index)?;
+                        current_file_index = Some(file_index);
+                    }
+                    for (seq_id_mod, rows) in buckets.iter().enumerate() {
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                rows.as_ptr() as *const u8,
+                                rows.len() * row_size,
+                            )
+                        };
+                        write_to_file(
+                            file_index,
+                            seq_id_mod as u32,
+                            bytes,
+                            &mut writers,
+                            &chunk_dir,
+                        )?;
                     }
                 }
             }
-        },
-    )
-    .expect("failed");
+        }
+
+        leftover = total - consumed;
+        if leftover > 0 {
+            raw_buf.copy_within(consumed..total, 0);
+        }
+    }
 
     // 最终批次处理完成后，刷新所有的 writer
     for writer in writers.values_mut() {
@@ -220,19 +315,21 @@ where
 
 fn process_chunk_file<P: AsRef<Path>>(
     args: &Args,
+    config: HashConfig,
     chunk_file: P,
     hash_files: &Vec<PathBuf>,
     large_page: &mut Page,
+    pool: &rayon::ThreadPool,
+    raw_buf: &mut Vec<u8>,
 ) -> Result<()> {
     let file = open_file(chunk_file)?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
 
     let (page_index, _) = read_chunk_header(&mut reader)?;
 
     let start = Instant::now();
 
     println!("start load table...");
-    let config = HashConfig::from_hash_header(&args.database.join("hash_config.k2d"))?;
 
     read_next_page(large_page, hash_files, page_index, config)?;
     // 计算持续时间
@@ -244,10 +341,10 @@ fn process_chunk_file<P: AsRef<Path>>(
         &config,
         &large_page,
         args.chunk_dir.clone(),
-        args.buffer_size,
         args.batch_size,
-        // page_index,
         args.num_threads,
+        pool,
+        raw_buf,
     )?;
 
     Ok(())
@@ -265,9 +362,27 @@ pub fn run(args: Args) -> Result<()> {
     println!("annotate start...");
     let config = HashConfig::from_hash_header(&args.database.join("hash_config.k2d"))
         .expect("Invalid or incomplete database: missing hash_config.k2d.");
+
+    // Reuse ThreadPool and slab buffer across all shards (avoids repeated 48MB page faults)
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(args.num_threads.max(1))
+        .build()
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let slot_size = std::mem::size_of::<Slot<u64>>();
+    let slab_bytes = (args.buffer_size / slot_size).max(64) * slot_size;
+    let mut raw_buf = vec![0u8; slab_bytes];
+
     let mut large_page = Page::with_capacity(0, config.hash_capacity);
     for chunk_file in &chunk_files {
-        process_chunk_file(&args, chunk_file, &hash_files, &mut large_page)?;
+        process_chunk_file(
+            &args,
+            config,
+            chunk_file,
+            &hash_files,
+            &mut large_page,
+            &pool,
+            &mut raw_buf,
+        )?;
         let _ = std::fs::remove_file(chunk_file);
     }
 

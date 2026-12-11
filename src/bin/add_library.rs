@@ -3,7 +3,6 @@ use flate2::bufread::MultiGzDecoder; // 支持 .gz 和 .fna
 use kun_peng::args::parse_size;
 use kun_peng::utils::{find_files, read_id_to_taxon_map};
 use rayon::prelude::*;
-use regex::Regex;
 use std::collections::{HashMap, HashSet}; 
 use std::fs::{create_dir_all, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Result, Write}; 
@@ -56,7 +55,7 @@ impl SizedWriter {
             .write(true)
             .truncate(true) // 这是安全的，因为 file_prefix 是唯一的
             .open(&path)?;
-        let writer = BufWriter::new(file);
+        let writer = BufWriter::with_capacity(64 * 1024, file);
 
         Ok(Self {
             writer,
@@ -99,7 +98,7 @@ impl SizedWriter {
                 .write(true)
                 .truncate(true) 
                 .open(&new_path)?;
-            self.writer = BufWriter::new(new_file);
+            self.writer = BufWriter::with_capacity(64 * 1024, new_file);
             self.bytes_written = 0;
         }
 
@@ -185,43 +184,40 @@ fn parse_header_to_map_entry(header: &str) -> Option<String> {
     None
 }
 
-// --- 已修改 ---
 /// 处理单个 FASTA 文件 (gz 或 plain)
 fn process_fasta_file(
     fasta_file: &PathBuf,
     map_writer: &mut BufWriter<File>,
     fna_writer: &mut SizedWriter,
-    fna_start: &Regex,
-) -> Result<()> { // <-- 这个 Result 可以是 Box<dyn Error>
+) -> Result<()> {
     let file = File::open(fasta_file)?;
     let is_gzipped = fasta_file.extension().and_then(|s| s.to_str()) == Some("gz");
-    
-    let reader: Box<dyn BufRead> = if is_gzipped {
-        Box::new(BufReader::new(MultiGzDecoder::new(BufReader::new(file))))
+
+    let mut reader: Box<dyn BufRead> = if is_gzipped {
+        Box::new(BufReader::with_capacity(
+            64 * 1024,
+            MultiGzDecoder::new(BufReader::with_capacity(64 * 1024, file)),
+        ))
     } else {
-        Box::new(BufReader::new(file))
+        Box::new(BufReader::with_capacity(64 * 1024, file))
     };
-    let mut reader = BufReader::new(reader);
 
     let mut line = String::new();
     let mut fna_buffer = String::new();
 
     while reader.read_line(&mut line)? != 0 {
-        if fna_start.is_match(&line) {
+        if line.starts_with('>') {
             // 找到了一个新的 FASTA 记录头 (>)
             if !fna_buffer.is_empty() {
                 fna_writer.write(fna_buffer.as_bytes())?;
                 fna_buffer.clear();
             }
 
-            // --- 这是新的错误处理逻辑 ---
             if let Some(map_entry) = parse_header_to_map_entry(&line) {
-                // 成功: 写入 map, 准备 fna_buffer
                 map_writer.write_all(map_entry.as_bytes())?;
                 map_writer.write_all(b"\n")?;
                 fna_buffer.push_str(&line);
             } else {
-                // 失败: 构造错误消息并返回 Err
                 let error_message = format!(
                     "Error in file '{}': Could not parse a valid taxid from FASTA header. \
                      \nPlease ensure the header contains a 'taxid|123' format.\
@@ -234,7 +230,6 @@ fn process_fasta_file(
                     error_message,
                 ));
             }
-            // --- 结束新逻辑 ---
         } else {
             // 这是序列行
             if !fna_buffer.is_empty() {
@@ -248,8 +243,6 @@ fn process_fasta_file(
         fna_writer.write(fna_buffer.as_bytes())?;
     }
 
-    fna_writer.flush()?;
-    map_writer.flush()?;
     Ok(())
 }
 
@@ -313,62 +306,54 @@ fn hash_file_content(file_path: &Path) -> Result<String> {
 }
 
 
-// --- 已修改 ---
-/// 并行添加 FASTA 文件，基于 merge_fna.rs::merge_fna_parallel
+struct AddWorkerWriters {
+    fna_writer: SizedWriter,
+    map_writer: BufWriter<File>,
+}
+
+impl Drop for AddWorkerWriters {
+    fn drop(&mut self) {
+        let _ = self.fna_writer.flush();
+        let _ = self.map_writer.flush();
+    }
+}
+
+/// 并行添加 FASTA 文件，每个 Rayon worker 独立持有写入器（无全局锁竞争）
 fn add_fna_parallel(
-    fasta_files: &Vec<PathBuf>, // <-- 列表现在是预先过滤过的
+    fasta_files: &Vec<PathBuf>,
     database: &PathBuf,
     library_dir: &PathBuf,
     max_file_size: u64,
-    run_prefix: String, 
-) -> Result<()> { // <-- 这个 Result 会从 try_for_each 传播上来
-    let fna_start: Regex = Regex::new(r"^>").unwrap(); 
-    let writers: Arc<Mutex<HashMap<usize, SizedWriter>>> = Arc::new(Mutex::new(HashMap::new()));
+    run_prefix: String,
+) -> Result<()> {
+    let next_worker_id = AtomicUsize::new(0);
 
-    // --- 改为 .try_for_each() 以便能中途退出 ---
-    let result = fasta_files.par_iter().try_for_each(|fasta_file| -> Result<()> {
-        let thread_index = rayon::current_thread_index().unwrap_or(0);
-        let mut writers = writers.lock().unwrap();
-        
-        let run_prefix_clone = run_prefix.clone();
+    fasta_files.par_iter().try_for_each_init(
+        || Option::<AddWorkerWriters>::None,
+        |worker_state, fasta_file| -> Result<()> {
+            let writers = worker_state.get_or_insert_with(|| {
+                let wid = next_worker_id.fetch_add(1, Ordering::Relaxed);
+                let fna_writer =
+                    SizedWriter::new(&library_dir, run_prefix.clone(), wid, max_file_size).unwrap();
+                let seqid2taxid_path = database.join(format!("add_seqid2taxid_{}.map", wid));
+                let map_writer = BufWriter::with_capacity(
+                    64 * 1024,
+                    OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .append(true)
+                        .open(&seqid2taxid_path)
+                        .unwrap(),
+                );
+                AddWorkerWriters {
+                    fna_writer,
+                    map_writer,
+                }
+            });
 
-        let fna_writer = writers.entry(thread_index).or_insert_with(|| {
-            SizedWriter::new(
-                &library_dir,
-                run_prefix_clone, 
-                thread_index,
-                max_file_size
-            ).unwrap()
-        });
-
-        let seqid2taxid_path =
-            database.join(format!("add_seqid2taxid_{}.map", thread_index));
-        let mut map_writer = BufWriter::new(
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .append(true) 
-                .open(&seqid2taxid_path)
-                .unwrap(),
-        );
-
-        // --- '?' 将在出错时立即传播 Err, 停止 .try_for_each ---
-        process_fasta_file(&fasta_file, &mut map_writer, fna_writer, &fna_start)?;
-
-        Ok(()) // <-- 此文件成功
-    });
-
-    // 检查 .try_for_each 的结果
-    if let Err(e) = result {
-        return Err(e);
-    }
-
-    // 确保所有 SizedWriter 都已 flush
-    let mut writers = writers.lock().unwrap();
-    for (_, writer) in writers.iter_mut() {
-        writer.flush()?;
-    }
-    Ok(())
+            process_fasta_file(fasta_file, &mut writers.map_writer, &mut writers.fna_writer)
+        },
+    )
 }
 
 pub fn run(args: Args) -> Result<()> {
