@@ -1,16 +1,21 @@
 use clap::Parser;
-use kun_peng::compact_hash::{FastDivider, HashConfig, Slot};
+use kun_peng::compact_hash::{
+    CompactSlot, FastDivider, HashConfig, SampleBlockHeader, WideSlot, SAMPLE_BLOCK_COMPACT,
+    SAMPLE_BLOCK_WIDE,
+};
 use kun_peng::utils::{
     create_partition_files, create_partition_writers, create_sample_file, get_file_limit,
     get_lastest_file_index, set_fd_limit,
 };
 use kun_peng::IndexOptions;
+use rayon::prelude::*;
 use seqkmer::{read_parallel_ref, FastxReader, Meros, MinimizerIterator, OptionPair, Reader};
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Error, ErrorKind, Result, Write};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// Command line arguments for the splitr program.
@@ -145,50 +150,110 @@ fn init_chunk_writers(
     writers
 }
 
-/// 处理record，直接按分区预分桶写入
+struct PartitionBucket {
+    compact: Vec<CompactSlot>,
+    wide: Vec<WideSlot>,
+}
+
+impl PartitionBucket {
+    fn new() -> Self {
+        Self {
+            compact: Vec::new(),
+            wide: Vec::new(),
+        }
+    }
+}
+
+/// 处理record，直接按分区预分桶写入紧凑 12B `CompactSlot`（大库短读）或 16B `WideSlot`（宽回退）
 fn process_record(
-    buckets: &mut [Vec<Slot<u64>>],
+    buckets: &mut [PartitionBucket],
     marker: &mut MinimizerIterator,
     hash_config: &HashConfig,
     chunk_div: &FastDivider,
-    seq_id: u64,
-    idx_bits: usize,
+    seq_id: u32,
+    can_compact: bool,
     offset: usize,
 ) -> usize {
     let mut count = 0usize;
     for (sort, hash_key) in marker {
-        let mut slot = hash_config.slot_u64(hash_key, seq_id);
+        let (idx, compacted) = hash_config.compact(hash_key);
+        let (partition_index, rem) = chunk_div.div_rem(idx as u64);
         let seq_sort = sort + offset;
-        let (partition_index, rem) = chunk_div.div_rem(slot.idx as u64);
 
-        slot.idx = (seq_sort << idx_bits) | (rem as usize);
         if let Some(bucket) = buckets.get_mut(partition_index as usize) {
-            bucket.push(slot);
+            if can_compact && seq_sort <= u16::MAX as usize {
+                bucket.compact.push(CompactSlot::new(
+                    rem as u32,
+                    seq_id,
+                    compacted as u16,
+                    seq_sort as u16,
+                ));
+            } else {
+                bucket.wide.push(WideSlot::new(
+                    rem as u32,
+                    seq_id,
+                    compacted,
+                    seq_sort as u32,
+                ));
+            }
         }
         count += 1;
     }
     offset + count
 }
 
+fn write_block<T>(
+    writer: &mut BufWriter<fs::File>,
+    file_index: u32,
+    flags: u32,
+    items: &[T],
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let header = SampleBlockHeader {
+        file_index,
+        count: items.len() as u32,
+        flags,
+    };
+    let hdr_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&header as *const SampleBlockHeader) as *const u8,
+            std::mem::size_of::<SampleBlockHeader>(),
+        )
+    };
+    let body_bytes = unsafe {
+        std::slice::from_raw_parts(
+            items.as_ptr() as *const u8,
+            items.len() * std::mem::size_of::<T>(),
+        )
+    };
+    writer.write_all(hdr_bytes)?;
+    writer.write_all(body_bytes)?;
+    Ok(())
+}
+
 fn write_data_to_file(
+    file_index: u32,
     k2_map: String,
-    buckets: Vec<Vec<Slot<u64>>>,
-    writers: &mut Vec<BufWriter<fs::File>>,
-    slot_size: usize,
+    buckets: Vec<PartitionBucket>,
+    writers: &[Mutex<BufWriter<fs::File>>],
     sample_writer: &mut BufWriter<fs::File>,
 ) {
     for (partition_index, bucket) in buckets.into_iter().enumerate() {
-        if bucket.is_empty() {
+        if bucket.compact.is_empty() && bucket.wide.is_empty() {
             continue;
         }
-        if let Some(writer) = writers.get_mut(partition_index) {
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    bucket.as_ptr() as *const u8,
-                    bucket.len() * slot_size,
-                )
-            };
-            writer.write_all(bytes).unwrap();
+        if let Some(writer_mutex) = writers.get(partition_index) {
+            let mut writer = writer_mutex.lock().unwrap();
+            if !bucket.compact.is_empty() {
+                write_block(&mut writer, file_index, SAMPLE_BLOCK_COMPACT, &bucket.compact)
+                    .expect("failed to write compact block");
+            }
+            if !bucket.wide.is_empty() {
+                write_block(&mut writer, file_index, SAMPLE_BLOCK_WIDE, &bucket.wide)
+                    .expect("failed to write wide block");
+            }
         }
     }
 
@@ -196,35 +261,41 @@ fn write_data_to_file(
 }
 
 fn process_fastx_file<R>(
-    args: &Args,
+    num_threads: usize,
     meros: Meros,
     hash_config: HashConfig,
     file_index: usize,
     reader: &mut R,
-    writers: &mut Vec<BufWriter<fs::File>>,
+    writers: &[Mutex<BufWriter<fs::File>>],
     sample_writer: &mut BufWriter<fs::File>,
 ) -> Result<()>
 where
     R: Reader,
 {
     let chunk_size = hash_config.hash_capacity;
+    assert!(
+        chunk_size <= u32::MAX as usize,
+        "hash_capacity ({}) exceeds u32::MAX",
+        chunk_size
+    );
     let chunk_div = FastDivider::new(chunk_size as u64);
     let partition = hash_config.partition;
-    let idx_bits = ((chunk_size as f64).log2().ceil() as usize).max(1);
-    let slot_size = std::mem::size_of::<Slot<u64>>();
+    let can_compact = hash_config.value_bits >= 16;
+    let file_index_u32 = file_index as u32;
 
     read_parallel_ref(
         reader,
-        args.num_threads as usize,
+        num_threads,
         &meros,
         |seqs| {
             let mut buffer = String::with_capacity(seqs.len() * 48);
-            let mut buckets: Vec<Vec<Slot<u64>>> = (0..partition).map(|_| Vec::new()).collect();
+            let mut buckets: Vec<PartitionBucket> =
+                (0..partition).map(|_| PartitionBucket::new()).collect();
             for seq in seqs {
                 let header = &seq.header;
                 let index = header.reads_index;
                 let dna_id = header.id.trim();
-                let seq_id = (file_index << 32 | index) as u64;
+                let seq_id = index as u32;
 
                 let mut offset = 0usize;
                 seq.body.apply_mut(|m_iter| {
@@ -234,7 +305,7 @@ where
                         &hash_config,
                         &chunk_div,
                         seq_id,
-                        idx_bits,
+                        can_compact,
                         offset,
                     );
                 });
@@ -269,36 +340,26 @@ where
         |dataset| {
             while let Some(data) = dataset.next() {
                 let (buffer, buckets) = data.unwrap();
-                write_data_to_file(buffer, buckets, writers, slot_size, sample_writer);
+                write_data_to_file(file_index_u32, buffer, buckets, writers, sample_writer);
             }
         },
     )
     .expect("failed");
 
+    sample_writer.flush()?;
     Ok(())
 }
 
-/// 处理样本文件
-fn process_files<F>(args: &Args, hash_config: HashConfig, mut action: F) -> Result<()>
-where
-    F: FnMut(usize, OptionPair<PathBuf>) -> Result<()>,
-{
+/// 准备全部样本列表并写入 `sample_file.map`
+fn prepare_sample_tasks(args: &Args) -> Result<Vec<(usize, OptionPair<PathBuf>)>> {
     let file_path = args.chunk_dir.join("sample_file.map");
     let mut file_writer = create_sample_file(&file_path);
     let mut file_index = get_lastest_file_index(&file_path)?;
 
-    let chunk_size = if args.paired_end_processing {
-        2
-    } else {
-        1
-    };
+    let chunk_size = if args.paired_end_processing { 2 } else { 1 };
     let files = args.input_files.chunks(chunk_size).collect::<Vec<_>>();
 
-    let file_bits = (((files.len() + file_index) as f64).log2().ceil() as usize).max(1);
-    if file_bits > hash_config.value_bits {
-        panic!("The number of files is too large to process.");
-    }
-
+    let mut tasks = Vec::with_capacity(files.len());
     for file_pair in files {
         file_index += 1;
         let path_pair = OptionPair::from_slice(file_pair);
@@ -308,12 +369,10 @@ where
             file_index,
             path_pair.reduce_str(",", |a| a.to_str().unwrap().to_string())
         )?;
-        file_writer.flush().unwrap();
-
-        action(file_index, path_pair)?;
+        tasks.push((file_index, path_pair));
     }
-
-    Ok(())
+    file_writer.flush()?;
+    Ok(tasks)
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -349,27 +408,68 @@ pub fn run(args: Args) -> Result<()> {
     let meros = idx_opts.as_meros();
     let start = Instant::now();
     let partition = hash_config.partition;
-    let mut writers: Vec<BufWriter<fs::File>> =
-        init_chunk_writers(&args, partition, hash_config.hash_capacity);
+    let writers: Vec<Mutex<BufWriter<fs::File>>> =
+        init_chunk_writers(&args, partition, hash_config.hash_capacity)
+            .into_iter()
+            .map(Mutex::new)
+            .collect();
 
-    process_files(&args, hash_config, |file_index, path_pair| {
-        let mut sample_writer =
-            create_sample_file(args.chunk_dir.join(format!("sample_id_{}.map", file_index)));
+    let tasks = prepare_sample_tasks(&args)?;
+    let max_concurrent_samples = if tasks.len() > 1 && args.num_threads >= 6 {
+        (args.num_threads / 3).clamp(1, 4).min(tasks.len())
+    } else {
+        1
+    };
+    let threads_per_sample = (args.num_threads / max_concurrent_samples).max(3);
 
-        let score = args.minimum_quality_score;
-        let mut reader = FastxReader::from_paths(path_pair, file_index, score)?;
-        process_fastx_file(
-            &args,
-            meros,
-            hash_config,
-            file_index,
-            &mut reader,
-            &mut writers,
-            &mut sample_writer,
-        )
-        .expect("process fastx file error");
-        Ok(())
-    })?;
+    if max_concurrent_samples > 1 {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(max_concurrent_samples)
+            .build()
+            .map_err(|e| Error::new(ErrorKind::Other, e))?;
+
+        pool.install(|| {
+            tasks
+                .into_par_iter()
+                .try_for_each(|(file_index, path_pair)| -> Result<()> {
+                    let mut sample_writer = create_sample_file(
+                        args.chunk_dir.join(format!("sample_id_{}.map", file_index)),
+                    );
+                    let score = args.minimum_quality_score;
+                    let mut reader = FastxReader::from_paths(path_pair, file_index, score)?;
+                    process_fastx_file(
+                        threads_per_sample,
+                        meros,
+                        hash_config,
+                        file_index,
+                        &mut reader,
+                        &writers,
+                        &mut sample_writer,
+                    )
+                })
+        })?;
+    } else {
+        for (file_index, path_pair) in tasks {
+            let mut sample_writer =
+                create_sample_file(args.chunk_dir.join(format!("sample_id_{}.map", file_index)));
+            let score = args.minimum_quality_score;
+            let mut reader = FastxReader::from_paths(path_pair, file_index, score)?;
+            process_fastx_file(
+                args.num_threads,
+                meros,
+                hash_config,
+                file_index,
+                &mut reader,
+                &writers,
+                &mut sample_writer,
+            )?;
+        }
+    }
+
+    for w in &writers {
+        w.lock().unwrap().flush()?;
+    }
+
     let duration = start.elapsed();
     println!("splitr took: {:?}", duration);
 

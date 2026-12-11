@@ -92,6 +92,95 @@ pub fn prefetch_read<T>(ptr: *const T) {
     }
 }
 
+/// Hint the Linux kernel to back large hash table allocations (>= 2 MiB) with 2 MiB
+/// Transparent Huge Pages (THP), dramatically reducing dTLB misses during 4 GiB random probes.
+#[inline]
+pub fn advise_hugepage<T>(slice: &[T]) {
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = std::mem::size_of_val(slice);
+        if bytes >= 2 * 1024 * 1024 {
+            unsafe {
+                libc::madvise(
+                    slice.as_ptr() as *mut libc::c_void,
+                    bytes,
+                    libc::MADV_HUGEPAGE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = slice;
+    }
+}
+
+pub const SAMPLE_BLOCK_COMPACT: u32 = 0;
+pub const SAMPLE_BLOCK_WIDE: u32 = 1;
+
+/// 12-byte block header written once per `(file_index, batch)` in `sample_*.k2`,
+/// eliminating per-slot `file_index` duplication across billions of records.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleBlockHeader {
+    pub file_index: u32,
+    pub count: u32,
+    pub flags: u32,
+}
+
+/// 12-byte compact slot for `sample_*.k2` when `value_bits >= 16` and `kmer_id <= u16::MAX`.
+/// Saves 25% intermediate `.k2` disk I/O compared to 16-byte `Slot<u64>`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactSlot {
+    pub rem: u32,
+    pub seq_id: u32,
+    pub comp_and_sort: u32, // high 16 bits: compacted_key, low 16 bits: kmer_id
+}
+
+impl CompactSlot {
+    #[inline(always)]
+    pub fn new(rem: u32, seq_id: u32, compacted: u16, kmer_id: u16) -> Self {
+        Self {
+            rem,
+            seq_id,
+            comp_and_sort: ((compacted as u32) << 16) | (kmer_id as u32),
+        }
+    }
+
+    #[inline(always)]
+    pub fn compacted(&self) -> u32 {
+        self.comp_and_sort >> 16
+    }
+
+    #[inline(always)]
+    pub fn kmer_id(&self) -> u32 {
+        self.comp_and_sort & 0xFFFF
+    }
+}
+
+/// 16-byte wide slot fallback for `sample_*.k2` when `value_bits < 16` or `kmer_id > u16::MAX`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WideSlot {
+    pub rem: u32,
+    pub seq_id: u32,
+    pub compacted: u32,
+    pub kmer_id: u32,
+}
+
+impl WideSlot {
+    #[inline(always)]
+    pub fn new(rem: u32, seq_id: u32, compacted: u32, kmer_id: u32) -> Self {
+        Self {
+            rem,
+            seq_id,
+            compacted,
+            kmer_id,
+        }
+    }
+}
+
 /// Trait for compact hash operations
 pub trait Compact: Default + PartialEq + Clone + Copy + Eq + Sized + Send + Sync + Debug {
     /// Creates a compacted value from a hash key
@@ -615,6 +704,7 @@ fn read_page_from_file<P: AsRef<Path>>(filename: P) -> Result<Page> {
     let mut file = std::fs::File::open(filename)?;
     let (index, capacity) = read_page_metadata(&mut file)?;
     let mut data = vec![0u32; capacity];
+    advise_hugepage(&data);
     read_page_data(&mut file, &mut data)?;
 
     Ok(Page::new(index, capacity, data))
@@ -626,7 +716,11 @@ fn read_large_page_from_file<P: AsRef<Path>>(large_page: &mut Page, filename: P)
     let (index, capacity) = read_page_metadata(&mut file)?;
 
     // Reuse existing allocated buffer capacity across pages without shrink_to_fit churn
+    let prev_cap = large_page.data.capacity();
     large_page.data.resize(capacity, 0);
+    if large_page.data.capacity() != prev_cap {
+        advise_hugepage(&large_page.data);
+    }
 
     read_page_data(&mut file, &mut large_page.data)?;
 
