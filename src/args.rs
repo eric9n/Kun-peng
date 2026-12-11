@@ -86,6 +86,11 @@ pub struct ClassifyArgs {
     #[clap(long, value_parser = clap::value_parser!(u32).range(1..=32), default_value_t = 4)]
     pub batch_size: u32,
 
+    /// Disable background prefetching of the next hash shard
+    /// (enabled by default for 2x shard RAM double-buffering; pass this flag on low-memory machines)
+    #[clap(long, action)]
+    pub no_prefetch_page: bool,
+
     /// Confidence score threshold
     #[clap(
         short = 'T',

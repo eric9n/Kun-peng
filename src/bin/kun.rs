@@ -129,6 +129,7 @@ impl From<ClassifyArgs> for annotate::Args {
             batch_size: item.batch_size,
             buffer_size: item.buffer_size,
             num_threads: item.num_threads,
+            no_prefetch_page: item.no_prefetch_page,
         }
     }
 }

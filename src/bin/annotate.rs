@@ -41,6 +41,11 @@ pub struct Args {
     /// The number of threads to use.
     #[clap(short = 'p', long = "num-threads", value_parser, default_value_t = num_cpus::get())]
     pub num_threads: usize,
+
+    /// Disable background prefetching of the next hash shard
+    /// (enabled by default for 2x shard RAM double-buffering; pass this flag on low-memory machines)
+    #[clap(long, action)]
+    pub no_prefetch_page: bool,
 }
 
 fn read_chunk_header<R: Read>(reader: &mut R) -> io::Result<(usize, usize)> {
@@ -532,6 +537,97 @@ fn process_chunk_file<P: AsRef<Path>>(
     Ok(())
 }
 
+/// Double-buffered shard loop: while the main thread probes shard `i` on `pool`,
+/// a background loader thread reads shard `i + 1` into the second ping-pong `Page` buffer.
+/// Peak page memory is strictly bounded to 2x `config.hash_capacity` (zero reallocations).
+fn run_with_prefetch(
+    args: &Args,
+    config: HashConfig,
+    chunk_files: &[PathBuf],
+    hash_files: &Vec<PathBuf>,
+    pool: &rayon::ThreadPool,
+) -> Result<()> {
+    type LoadedShard<'a> = (&'a PathBuf, BufReader<File>, Page, std::time::Duration);
+
+    let (empty_tx, empty_rx) = mpsc::sync_channel::<Page>(2);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<LoadedShard<'_>>>(1);
+
+    // Seed two reusable ping-pong Page buffers.
+    empty_tx
+        .send(Page::with_capacity(0, config.hash_capacity))
+        .expect("empty_tx seed 1");
+    empty_tx
+        .send(Page::with_capacity(0, config.hash_capacity))
+        .expect("empty_tx seed 2");
+
+    std::thread::scope(|s| -> Result<()> {
+        let loader_handle = s.spawn(move || {
+            for chunk_file in chunk_files {
+                let mut page = match empty_rx.recv() {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                let load_res = (|| -> io::Result<(BufReader<File>, std::time::Duration)> {
+                    let file = open_file(chunk_file)?;
+                    let mut reader = BufReader::with_capacity(256 * 1024, file);
+                    let (page_index, _) = read_chunk_header(&mut reader)?;
+                    let t0 = Instant::now();
+                    read_next_page(&mut page, hash_files, page_index, config)?;
+                    Ok((reader, t0.elapsed()))
+                })();
+                match load_res {
+                    Ok((reader, dur)) => {
+                        if ready_tx.send(Ok((chunk_file, reader, page, dur))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut run_res: Result<()> = Ok(());
+        for shard_res in &ready_rx {
+            let (chunk_file, mut reader, page, load_dur) = match shard_res {
+                Ok(v) => v,
+                Err(e) => {
+                    run_res = Err(e);
+                    break;
+                }
+            };
+            println!("start load table...");
+            println!("load table took: {:?} (prefetched)", load_dur);
+
+            let res = process_batch(
+                &mut reader,
+                &config,
+                &page,
+                &args.chunk_dir,
+                args.buffer_size,
+                args.batch_size,
+                args.num_threads,
+                pool,
+            );
+            let _ = std::fs::remove_file(chunk_file);
+
+            if let Err(e) = res {
+                run_res = Err(e);
+                break;
+            }
+            // Return the finished Page buffer so the loader can reuse it for shard i + 2.
+            let _ = empty_tx.send(page);
+        }
+
+        drop(ready_rx);
+        drop(empty_tx);
+        let _ = loader_handle.join();
+        run_res
+    })
+}
+
 pub fn run(args: Args) -> Result<()> {
     let chunk_files = find_and_sort_files(&args.chunk_dir, "sample", ".k2", true)?;
     let hash_files = find_and_sort_files(&args.database, "hash", ".k2d", true)
@@ -547,10 +643,14 @@ pub fn run(args: Args) -> Result<()> {
         .build()
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
-    let mut large_page = Page::with_capacity(0, config.hash_capacity);
-    for chunk_file in &chunk_files {
-        process_chunk_file(&args, config, chunk_file, &hash_files, &mut large_page, &pool)?;
-        let _ = std::fs::remove_file(chunk_file);
+    if !args.no_prefetch_page && chunk_files.len() > 1 {
+        run_with_prefetch(&args, config, &chunk_files, &hash_files, &pool)?;
+    } else {
+        let mut large_page = Page::with_capacity(0, config.hash_capacity);
+        for chunk_file in &chunk_files {
+            process_chunk_file(&args, config, chunk_file, &hash_files, &mut large_page, &pool)?;
+            let _ = std::fs::remove_file(chunk_file);
+        }
     }
 
     let duration = start.elapsed();
