@@ -1,4 +1,6 @@
-use crate::compact_hash::{ChunkCell, Compact, FastDivider, HashConfig, Slot};
+use crate::compact_hash::{
+    advise_hugepage, prefetch_read, ChunkCell, Compact, FastDivider, HashConfig, Slot,
+};
 use crate::taxonomy::{NCBITaxonomy, Taxonomy};
 #[cfg(target_endian = "little")]
 use bytemuck::cast_slice;
@@ -12,9 +14,11 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Result as IOResult, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
 
-// Define the number of Cells processed per batch
-const BATCH_SIZE: usize = 81920;
+// Number of cells per async slab (1M cells = 8 MiB for ChunkCell, 16 MiB for Slot<u32>)
+const BATCH_SIZE: usize = 1_048_576;
+const PREFETCH_DIST: usize = 24;
 
 /// Sets a cell in the page with the given item, handling collisions and LCA calculations.
 /// Uses Read-before-CAS to avoid unnecessary atomic writes and cache-line invalidation
@@ -159,107 +163,217 @@ pub fn process_k2file_with_buf(
             .for_each(|cell| cell.store(0, Ordering::Relaxed));
     }
     if page_buf.len() < capacity {
+        let prev_cap = page_buf.capacity();
         page_buf.resize_with(capacity, || AtomicU32::new(0));
+        if page_buf.capacity() != prev_cap {
+            advise_hugepage(&page_buf);
+        }
     }
     let page: &[AtomicU32] = &page_buf[..capacity];
 
     let file = open_file(&chunk_file)?;
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut reader = BufReader::with_capacity(2 * 1024 * 1024, file);
 
     if page_size <= u32::MAX as usize {
-        // Standard path (shard <= 16 GiB): 8-byte ChunkCell
+        // Standard path (shard <= 16 GiB): 8-byte ChunkCell with 2-stage async slab reader + prefetch
         let cell_size = std::mem::size_of::<ChunkCell>();
-        let mut batch_buf = vec![ChunkCell::new(0, 0); BATCH_SIZE];
-        let mut leftover = 0usize;
-
-        loop {
-            let raw_bytes = unsafe {
-                std::slice::from_raw_parts_mut(
-                    batch_buf.as_mut_ptr() as *mut u8,
-                    BATCH_SIZE * cell_size,
-                )
-            };
-            let bytes_read = reader.read(&mut raw_bytes[leftover..])?;
-            if bytes_read == 0 {
-                break;
-            }
-
-            let total_bytes = leftover + bytes_read;
-            let cells_in_batch = total_bytes / cell_size;
-            let consumed_bytes = cells_in_batch * cell_size;
-
-            if cells_in_batch > 0 {
-                batch_buf[..cells_in_batch].par_iter().for_each(|item| {
-                    set_page_cell(
-                        taxonomy,
-                        page,
-                        item.idx as usize,
-                        item.value,
-                        capacity,
-                        value_bits,
-                        value_mask,
-                    );
-                });
-            }
-
-            leftover = total_bytes - consumed_bytes;
-            if leftover > 0 {
-                let raw_bytes = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        batch_buf.as_mut_ptr() as *mut u8,
-                        BATCH_SIZE * cell_size,
-                    )
-                };
-                raw_bytes.copy_within(consumed_bytes..total_bytes, 0);
-            }
+        let (empty_tx, empty_rx) = mpsc::sync_channel::<Vec<ChunkCell>>(3);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<IOResult<(Vec<ChunkCell>, usize)>>(2);
+        for _ in 0..3 {
+            let _ = empty_tx.send(vec![ChunkCell::new(0, 0); BATCH_SIZE]);
         }
+
+        std::thread::scope(|s| -> IOResult<()> {
+            let reader_handle = s.spawn(move || {
+                let mut carry = [0u8; 8];
+                let mut leftover = 0usize;
+                loop {
+                    let mut buf = match empty_rx.recv() {
+                        Ok(b) => b,
+                        Err(_) => break,
+                    };
+                    let raw_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            buf.as_mut_ptr() as *mut u8,
+                            BATCH_SIZE * cell_size,
+                        )
+                    };
+                    if leftover > 0 {
+                        raw_bytes[..leftover].copy_from_slice(&carry[..leftover]);
+                    }
+                    let mut filled = leftover;
+                    let mut eof = false;
+                    while filled < raw_bytes.len() {
+                        match reader.read(&mut raw_bytes[filled..]) {
+                            Ok(0) => {
+                                eof = true;
+                                break;
+                            }
+                            Ok(n) => filled += n,
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+                    let cells_in_batch = filled / cell_size;
+                    let consumed_bytes = cells_in_batch * cell_size;
+                    leftover = filled - consumed_bytes;
+                    if leftover > 0 {
+                        carry[..leftover].copy_from_slice(&raw_bytes[consumed_bytes..filled]);
+                    }
+                    if cells_in_batch > 0 {
+                        if ready_tx.send(Ok((buf, cells_in_batch))).is_err() {
+                            break;
+                        }
+                    }
+                    if eof {
+                        break;
+                    }
+                }
+            });
+
+            let mut run_res: IOResult<()> = Ok(());
+            for slab_res in &ready_rx {
+                let (buf, cells_in_batch) = match slab_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        run_res = Err(e);
+                        break;
+                    }
+                };
+                buf[..cells_in_batch].par_chunks(8192).for_each(|chunk| {
+                    let len = chunk.len();
+                    for i in 0..len {
+                        if i + PREFETCH_DIST < len {
+                            let raw_p = chunk[i + PREFETCH_DIST].idx as usize;
+                            let p_idx = if raw_p < capacity {
+                                raw_p
+                            } else {
+                                raw_p % capacity
+                            };
+                            prefetch_read(unsafe { page.as_ptr().add(p_idx) });
+                        }
+                        let item = &chunk[i];
+                        set_page_cell(
+                            taxonomy,
+                            page,
+                            item.idx as usize,
+                            item.value,
+                            capacity,
+                            value_bits,
+                            value_mask,
+                        );
+                    }
+                });
+                let _ = empty_tx.send(buf);
+            }
+
+            drop(ready_rx);
+            drop(empty_tx);
+            let _ = reader_handle.join();
+            run_res
+        })?;
     } else {
         // Large-shard fallback (shard > 16 GiB, e.g. 32 GiB / 64 GiB): 16-byte Slot<u32>
         let cell_size = std::mem::size_of::<Slot<u32>>();
-        let mut batch_buf = vec![Slot::new(0usize, 0u32); BATCH_SIZE];
-        let mut leftover = 0usize;
-
-        loop {
-            let raw_bytes = unsafe {
-                std::slice::from_raw_parts_mut(
-                    batch_buf.as_mut_ptr() as *mut u8,
-                    BATCH_SIZE * cell_size,
-                )
-            };
-            let bytes_read = reader.read(&mut raw_bytes[leftover..])?;
-            if bytes_read == 0 {
-                break;
-            }
-
-            let total_bytes = leftover + bytes_read;
-            let cells_in_batch = total_bytes / cell_size;
-            let consumed_bytes = cells_in_batch * cell_size;
-
-            if cells_in_batch > 0 {
-                batch_buf[..cells_in_batch].par_iter().for_each(|item| {
-                    set_page_cell(
-                        taxonomy,
-                        page,
-                        item.idx,
-                        item.value,
-                        capacity,
-                        value_bits,
-                        value_mask,
-                    );
-                });
-            }
-
-            leftover = total_bytes - consumed_bytes;
-            if leftover > 0 {
-                let raw_bytes = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        batch_buf.as_mut_ptr() as *mut u8,
-                        BATCH_SIZE * cell_size,
-                    )
-                };
-                raw_bytes.copy_within(consumed_bytes..total_bytes, 0);
-            }
+        let (empty_tx, empty_rx) = mpsc::sync_channel::<Vec<Slot<u32>>>(3);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<IOResult<(Vec<Slot<u32>>, usize)>>(2);
+        for _ in 0..3 {
+            let _ = empty_tx.send(vec![Slot::new(0usize, 0u32); BATCH_SIZE]);
         }
+
+        std::thread::scope(|s| -> IOResult<()> {
+            let reader_handle = s.spawn(move || {
+                let mut carry = [0u8; 16];
+                let mut leftover = 0usize;
+                loop {
+                    let mut buf = match empty_rx.recv() {
+                        Ok(b) => b,
+                        Err(_) => break,
+                    };
+                    let raw_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            buf.as_mut_ptr() as *mut u8,
+                            BATCH_SIZE * cell_size,
+                        )
+                    };
+                    if leftover > 0 {
+                        raw_bytes[..leftover].copy_from_slice(&carry[..leftover]);
+                    }
+                    let mut filled = leftover;
+                    let mut eof = false;
+                    while filled < raw_bytes.len() {
+                        match reader.read(&mut raw_bytes[filled..]) {
+                            Ok(0) => {
+                                eof = true;
+                                break;
+                            }
+                            Ok(n) => filled += n,
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+                    let cells_in_batch = filled / cell_size;
+                    let consumed_bytes = cells_in_batch * cell_size;
+                    leftover = filled - consumed_bytes;
+                    if leftover > 0 {
+                        carry[..leftover].copy_from_slice(&raw_bytes[consumed_bytes..filled]);
+                    }
+                    if cells_in_batch > 0 {
+                        if ready_tx.send(Ok((buf, cells_in_batch))).is_err() {
+                            break;
+                        }
+                    }
+                    if eof {
+                        break;
+                    }
+                }
+            });
+
+            let mut run_res: IOResult<()> = Ok(());
+            for slab_res in &ready_rx {
+                let (buf, cells_in_batch) = match slab_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        run_res = Err(e);
+                        break;
+                    }
+                };
+                buf[..cells_in_batch].par_chunks(8192).for_each(|chunk| {
+                    let len = chunk.len();
+                    for i in 0..len {
+                        if i + PREFETCH_DIST < len {
+                            let raw_p = chunk[i + PREFETCH_DIST].idx;
+                            let p_idx = if raw_p < capacity {
+                                raw_p
+                            } else {
+                                raw_p % capacity
+                            };
+                            prefetch_read(unsafe { page.as_ptr().add(p_idx) });
+                        }
+                        let item = &chunk[i];
+                        set_page_cell(
+                            taxonomy,
+                            page,
+                            item.idx,
+                            item.value,
+                            capacity,
+                            value_bits,
+                            value_mask,
+                        );
+                    }
+                });
+                let _ = empty_tx.send(buf);
+            }
+
+            drop(ready_rx);
+            drop(empty_tx);
+            let _ = reader_handle.join();
+            run_res
+        })?;
     }
 
     let size_count =

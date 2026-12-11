@@ -62,6 +62,39 @@ impl DenseSeqMap {
     }
 }
 
+#[inline]
+fn parse_map_line(line: &str, base_ptr: usize) -> Option<(usize, SeqMeta)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.splitn(4, '\t');
+    let (p0, p1, p2, p3) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let id = p0.parse::<usize>().ok()?;
+    let mut count_parts = p3.split('|');
+    let kmer_count1 = count_parts.next()?.parse::<u32>().ok()?;
+    let kmer_count2 = count_parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(NO_SECOND_MATE);
+    let dna_slice = trim_pair_info_str(p1);
+    let dna_off = (dna_slice.as_ptr() as usize - base_ptr) as u32;
+    let dna_len = dna_slice.len().min(u16::MAX as usize) as u16;
+    let size_off = (p2.as_ptr() as usize - base_ptr) as u32;
+    let size_len = p2.len().min(u16::MAX as usize) as u16;
+    Some((
+        id,
+        SeqMeta {
+            dna_id_off: dna_off,
+            dna_id_len: dna_len,
+            seq_size_off: size_off,
+            seq_size_len: size_len,
+            kmer_count1,
+            kmer_count2,
+        },
+    ))
+}
+
 fn read_id_to_seq_map_dense<P: AsRef<Path>>(filename: P) -> Result<DenseSeqMap> {
     let raw = std::fs::read(filename)?;
     // Validate UTF-8 once up front so per-read slice access is guaranteed safe
@@ -69,49 +102,80 @@ fn read_id_to_seq_map_dense<P: AsRef<Path>>(filename: P) -> Result<DenseSeqMap> 
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let base_ptr = text.as_ptr() as usize;
 
-    let mut items: Vec<Option<SeqMeta>> = Vec::new();
-    let mut count = 0usize;
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    // Parallel line parsing for large maps (>= 1 MiB); sequential for tiny maps
+    if raw.len() >= 1024 * 1024 {
+        let bytes = text.as_bytes();
+        let n_chunks = rayon::current_num_threads().max(1);
+        let approx = bytes.len() / n_chunks;
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_chunks);
+        let mut start = 0usize;
+        for c in 0..n_chunks {
+            if start >= bytes.len() {
+                break;
+            }
+            let end = if c + 1 == n_chunks {
+                bytes.len()
+            } else {
+                let mut pos = (start + approx).min(bytes.len());
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                if pos < bytes.len() {
+                    pos + 1
+                } else {
+                    bytes.len()
+                }
+            };
+            if end > start {
+                ranges.push((start, end));
+            }
+            start = end;
         }
-        let mut parts = trimmed.splitn(4, '\t');
-        if let (Some(p0), Some(p1), Some(p2), Some(p3)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        {
-            if let Ok(id) = p0.parse::<usize>() {
-                let mut count_parts = p3.split('|');
-                if let Some(c1_str) = count_parts.next() {
-                    if let Ok(kmer_count1) = c1_str.parse::<u32>() {
-                        let kmer_count2 = count_parts
-                            .next()
-                            .and_then(|s| s.parse::<u32>().ok())
-                            .unwrap_or(NO_SECOND_MATE);
-                        let dna_slice = trim_pair_info_str(p1);
-                        let dna_off = (dna_slice.as_ptr() as usize - base_ptr) as u32;
-                        let dna_len = dna_slice.len().min(u16::MAX as usize) as u16;
-                        let size_off = (p2.as_ptr() as usize - base_ptr) as u32;
-                        let size_len = p2.len().min(u16::MAX as usize) as u16;
 
-                        if id >= items.len() {
-                            items.resize(id + 1, None);
+        let parsed: Vec<(usize, Vec<(usize, SeqMeta)>)> = ranges
+            .par_iter()
+            .map(|&(s, e)| {
+                let slice = unsafe { std::str::from_utf8_unchecked(&bytes[s..e]) };
+                let mut entries = Vec::with_capacity((e - s) / 36 + 16);
+                let mut max_id = 0usize;
+                for line in slice.lines() {
+                    if let Some((id, meta)) = parse_map_line(line, base_ptr) {
+                        if id > max_id {
+                            max_id = id;
                         }
-                        if items[id].is_none() {
-                            count += 1;
-                        }
-                        items[id] = Some(SeqMeta {
-                            dna_id_off: dna_off,
-                            dna_id_len: dna_len,
-                            seq_size_off: size_off,
-                            seq_size_len: size_len,
-                            kmer_count1,
-                            kmer_count2,
-                        });
+                        entries.push((id, meta));
                     }
                 }
+                (max_id, entries)
+            })
+            .collect();
+
+        let global_max = parsed.iter().map(|(m, _)| *m).max().unwrap_or(0);
+        let total_entries: usize = parsed.iter().map(|(_, v)| v.len()).sum();
+        let mut items = vec![None; if total_entries > 0 { global_max + 1 } else { 0 }];
+        let mut count = 0usize;
+        for (_, entries) in parsed {
+            for (id, meta) in entries {
+                if items[id].is_none() {
+                    count += 1;
+                }
+                items[id] = Some(meta);
             }
+        }
+        return Ok(DenseSeqMap { raw, items, count });
+    }
+
+    let mut items: Vec<Option<SeqMeta>> = Vec::new();
+    let mut count = 0usize;
+    for line in text.lines() {
+        if let Some((id, meta)) = parse_map_line(line, base_ptr) {
+            if id >= items.len() {
+                items.resize(id + 1, None);
+            }
+            if items[id].is_none() {
+                count += 1;
+            }
+            items[id] = Some(meta);
         }
     }
 
@@ -320,83 +384,111 @@ fn process_batch<P: AsRef<Path> + Sync>(
 
                     let (grouped_rows, spans) = group_rows_by_seq_id(raw_rows);
 
-                    let sub_results: Vec<(TaxonCounters, usize)> = spans
-                        .par_chunks(512)
-                        .map(|span_chunk| {
-                            let mut output_buf = String::with_capacity(span_chunk.len() * 64);
-                            let mut hit_buf = String::with_capacity(256);
-                            let mut read_buf: Vec<Row> = Vec::with_capacity(64);
-                            let mut counts: Vec<(u32, u64)> = Vec::with_capacity(16);
-                            let mut local_taxon_counts = TaxonCounters::new();
-                            let mut local_classified = 0usize;
-
-                            for &(s_idx, e_idx) in span_chunk {
-                                read_buf.clear();
-                                read_buf.extend_from_slice(&grouped_rows[s_idx..e_idx]);
-                                if read_buf.len() > 1 {
-                                    read_buf.sort_unstable_by_key(|r| r.kmer_id);
-                                }
-                                let k = read_buf[0].seq_id;
-                                if let Some(item) = id_map.get(k) {
-                                    let k1 = item.kmer_count1 as usize;
-                                    let range = OptionPair::from((
-                                        (0, k1),
-                                        if item.kmer_count2 == NO_SECOND_MATE {
-                                            None
-                                        } else {
-                                            Some((k1, item.kmer_count2 as usize + k1))
-                                        },
-                                    ));
-                                    let (status, ext_call, classified) =
-                                        classify_and_write_hit_string(
-                                            &read_buf,
-                                            &range,
-                                            taxonomy,
-                                            confidence_threshold,
-                                            minimum_hit_groups,
-                                            value_mask,
-                                            report_kmer_data,
-                                            &mut counts,
-                                            &mut local_taxon_counts,
-                                            &mut hit_buf,
-                                        );
-                                    if classified {
-                                        local_classified += 1;
+                    // Per-thread fold + parallel tree reduce: allocates ~1 TaxonCounters per worker
+                    // thread instead of thousands of per-chunk HLL+ HashMaps, eliminating massive
+                    // HLL+ allocation and serial merge overhead under `-K`.
+                    let (merged_counts, merged_classified) = spans
+                        .par_chunks(2048)
+                        .fold(
+                            || {
+                                (
+                                    TaxonCounters::new(),
+                                    0usize,
+                                    String::with_capacity(256 * 1024),
+                                    String::with_capacity(256),
+                                    Vec::<Row>::with_capacity(64),
+                                    Vec::<(u32, u64)>::with_capacity(16),
+                                )
+                            },
+                            |(
+                                mut local_taxon_counts,
+                                mut local_classified,
+                                mut output_buf,
+                                mut hit_buf,
+                                mut read_buf,
+                                mut counts,
+                            ),
+                             span_chunk| {
+                                for &(s_idx, e_idx) in span_chunk {
+                                    read_buf.clear();
+                                    read_buf.extend_from_slice(&grouped_rows[s_idx..e_idx]);
+                                    if read_buf.len() > 1 {
+                                        read_buf.sort_unstable_by_key(|r| r.kmer_id);
                                     }
-                                    let _ = writeln!(
-                                        output_buf,
-                                        "{}\t{}\t{}\t{}\t{}",
-                                        status,
-                                        id_map.dna_id(item),
-                                        ext_call,
-                                        id_map.seq_size(item),
-                                        hit_buf
-                                    );
-                                } else {
-                                    eprintln!("can't find {} in sample_id map file", k);
+                                    let k = read_buf[0].seq_id;
+                                    if let Some(item) = id_map.get(k) {
+                                        let k1 = item.kmer_count1 as usize;
+                                        let range = OptionPair::from((
+                                            (0, k1),
+                                            if item.kmer_count2 == NO_SECOND_MATE {
+                                                None
+                                            } else {
+                                                Some((k1, item.kmer_count2 as usize + k1))
+                                            },
+                                        ));
+                                        let (status, ext_call, classified) =
+                                            classify_and_write_hit_string(
+                                                &read_buf,
+                                                &range,
+                                                taxonomy,
+                                                confidence_threshold,
+                                                minimum_hit_groups,
+                                                value_mask,
+                                                report_kmer_data,
+                                                &mut counts,
+                                                &mut local_taxon_counts,
+                                                &mut hit_buf,
+                                            );
+                                        if classified {
+                                            local_classified += 1;
+                                        }
+                                        let _ = writeln!(
+                                            output_buf,
+                                            "{}\t{}\t{}\t{}\t{}",
+                                            status,
+                                            id_map.dna_id(item),
+                                            ext_call,
+                                            id_map.seq_size(item),
+                                            hit_buf
+                                        );
+                                    } else {
+                                        eprintln!("can't find {} in sample_id map file", k);
+                                    }
                                 }
-                            }
 
+                                if output_buf.len() >= 256 * 1024 {
+                                    let flushed = std::mem::replace(
+                                        &mut output_buf,
+                                        String::with_capacity(256 * 1024),
+                                    );
+                                    let _ = out_tx.send(flushed);
+                                }
+
+                                (
+                                    local_taxon_counts,
+                                    local_classified,
+                                    output_buf,
+                                    hit_buf,
+                                    read_buf,
+                                    counts,
+                                )
+                            },
+                        )
+                        .map(|(lc, cl, output_buf, _, _, _)| {
                             if !output_buf.is_empty() {
                                 let _ = out_tx.send(output_buf);
                             }
-
-                            (local_taxon_counts, local_classified)
+                            (lc, cl)
                         })
-                        .collect();
-
-                    let mut merged_counts = TaxonCounters::new();
-                    let mut merged_classified = 0usize;
-                    for (lc, cl) in sub_results {
-                        merged_classified += cl;
-                        for (key, value) in lc {
-                            merged_counts
-                                .entry(key)
-                                .or_default()
-                                .merge(&value)
-                                .unwrap();
-                        }
-                    }
+                        .reduce(
+                            || (TaxonCounters::new(), 0usize),
+                            |(mut a, ca), (b, cb)| {
+                                for (key, value) in b {
+                                    a.entry(key).or_default().merge(&value).unwrap();
+                                }
+                                (a, ca + cb)
+                            },
+                        );
 
                     Ok((merged_counts, merged_classified))
                 })
