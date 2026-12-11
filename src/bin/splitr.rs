@@ -1,7 +1,7 @@
 use clap::Parser;
 use kun_peng::compact_hash::{
-    CompactSlot, FastDivider, HashConfig, SampleBlockHeader, WideSlot, SAMPLE_BLOCK_COMPACT,
-    SAMPLE_BLOCK_WIDE,
+    CompactSlot, FastDivider, HashConfig, HugeSlot, SampleBlockHeader, WideSlot,
+    SAMPLE_BLOCK_COMPACT, SAMPLE_BLOCK_HUGE, SAMPLE_BLOCK_WIDE,
 };
 use kun_peng::utils::{
     create_partition_files, create_partition_writers, create_sample_file, get_file_limit,
@@ -153,6 +153,7 @@ fn init_chunk_writers(
 struct PartitionBucket {
     compact: Vec<CompactSlot>,
     wide: Vec<WideSlot>,
+    huge: Vec<HugeSlot>,
 }
 
 impl PartitionBucket {
@@ -160,11 +161,15 @@ impl PartitionBucket {
         Self {
             compact: Vec::new(),
             wide: Vec::new(),
+            huge: Vec::new(),
         }
     }
 }
 
-/// 处理record，直接按分区预分桶写入紧凑 12B `CompactSlot`（大库短读）或 16B `WideSlot`（宽回退）
+/// 处理record，按需自动选择：
+/// - 12B `CompactSlot`（常规 4G/16G 分片 + 短读）
+/// - 16B `WideSlot`（小库或 >65k minimizer 超长序列）
+/// - 24B `HugeSlot`（>16 GiB 超大分片，如 32G/64G，rem > u32::MAX）
 fn process_record(
     buckets: &mut [PartitionBucket],
     marker: &mut MinimizerIterator,
@@ -181,7 +186,11 @@ fn process_record(
         let seq_sort = sort + offset;
 
         if let Some(bucket) = buckets.get_mut(partition_index as usize) {
-            if can_compact && seq_sort <= u16::MAX as usize {
+            if rem > u32::MAX as u64 {
+                bucket
+                    .huge
+                    .push(HugeSlot::new(rem, seq_id, compacted, seq_sort as u32));
+            } else if can_compact && seq_sort <= u16::MAX as usize {
                 bucket.compact.push(CompactSlot::new(
                     rem as u32,
                     seq_id,
@@ -241,7 +250,7 @@ fn write_data_to_file(
     sample_writer: &mut BufWriter<fs::File>,
 ) {
     for (partition_index, bucket) in buckets.into_iter().enumerate() {
-        if bucket.compact.is_empty() && bucket.wide.is_empty() {
+        if bucket.compact.is_empty() && bucket.wide.is_empty() && bucket.huge.is_empty() {
             continue;
         }
         if let Some(writer_mutex) = writers.get(partition_index) {
@@ -253,6 +262,10 @@ fn write_data_to_file(
             if !bucket.wide.is_empty() {
                 write_block(&mut writer, file_index, SAMPLE_BLOCK_WIDE, &bucket.wide)
                     .expect("failed to write wide block");
+            }
+            if !bucket.huge.is_empty() {
+                write_block(&mut writer, file_index, SAMPLE_BLOCK_HUGE, &bucket.huge)
+                    .expect("failed to write huge block");
             }
         }
     }
@@ -273,11 +286,6 @@ where
     R: Reader,
 {
     let chunk_size = hash_config.hash_capacity;
-    assert!(
-        chunk_size <= u32::MAX as usize,
-        "hash_capacity ({}) exceeds u32::MAX",
-        chunk_size
-    );
     let chunk_div = FastDivider::new(chunk_size as u64);
     let partition = hash_config.partition;
     let can_compact = hash_config.value_bits >= 16;

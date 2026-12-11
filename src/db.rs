@@ -1,4 +1,4 @@
-use crate::compact_hash::{Compact, FastDivider, HashConfig, Slot};
+use crate::compact_hash::{ChunkCell, Compact, FastDivider, HashConfig, Slot};
 use crate::taxonomy::{NCBITaxonomy, Taxonomy};
 #[cfg(target_endian = "little")]
 use bytemuck::cast_slice;
@@ -23,18 +23,19 @@ const BATCH_SIZE: usize = 81920;
 fn set_page_cell(
     taxonomy: &Taxonomy,
     page: &[AtomicU32],
-    item: &Slot<u32>,
+    raw_idx: usize,
+    item_value: u32,
     page_size: usize,
     value_bits: usize,
     value_mask: usize,
 ) {
-    let mut idx = if item.idx < page_size {
-        item.idx
+    let mut idx = if raw_idx < page_size {
+        raw_idx
     } else {
-        item.idx % page_size
+        raw_idx % page_size
     };
-    let item_taxid: u32 = item.value.right(value_mask).to_u32();
-    let compact_key = item.value.left(value_bits);
+    let item_taxid: u32 = item_value.right(value_mask).to_u32();
+    let compact_key = item_value.left(value_bits);
     let first_idx = idx;
 
     loop {
@@ -44,7 +45,7 @@ fn set_page_cell(
             if current == 0 || current_taxid == 0 {
                 match page[idx].compare_exchange_weak(
                     current,
-                    item.value,
+                    item_value,
                     Ordering::AcqRel,
                     Ordering::Relaxed,
                 ) {
@@ -165,36 +166,99 @@ pub fn process_k2file_with_buf(
     let file = open_file(&chunk_file)?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
 
-    let cell_size = std::mem::size_of::<Slot<u32>>();
-    let batch_buffer_size = cell_size * BATCH_SIZE;
-    let mut batch_buffer = vec![0u8; batch_buffer_size];
-    let mut leftover = 0usize;
+    if page_size <= u32::MAX as usize {
+        // Standard path (shard <= 16 GiB): 8-byte ChunkCell
+        let cell_size = std::mem::size_of::<ChunkCell>();
+        let mut batch_buf = vec![ChunkCell::new(0, 0); BATCH_SIZE];
+        let mut leftover = 0usize;
 
-    loop {
-        let bytes_read = reader.read(&mut batch_buffer[leftover..])?;
-        if bytes_read == 0 {
-            break;
-        }
-
-        let total_bytes = leftover + bytes_read;
-        let cells_in_batch = total_bytes / cell_size;
-        let consumed_bytes = cells_in_batch * cell_size;
-
-        if cells_in_batch > 0 {
-            let cells = unsafe {
-                std::slice::from_raw_parts(
-                    batch_buffer.as_ptr() as *const Slot<u32>,
-                    cells_in_batch,
+        loop {
+            let raw_bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    batch_buf.as_mut_ptr() as *mut u8,
+                    BATCH_SIZE * cell_size,
                 )
             };
-            cells.par_iter().for_each(|item| {
-                set_page_cell(taxonomy, page, item, capacity, value_bits, value_mask);
-            });
-        }
+            let bytes_read = reader.read(&mut raw_bytes[leftover..])?;
+            if bytes_read == 0 {
+                break;
+            }
 
-        leftover = total_bytes - consumed_bytes;
-        if leftover > 0 {
-            batch_buffer.copy_within(consumed_bytes..total_bytes, 0);
+            let total_bytes = leftover + bytes_read;
+            let cells_in_batch = total_bytes / cell_size;
+            let consumed_bytes = cells_in_batch * cell_size;
+
+            if cells_in_batch > 0 {
+                batch_buf[..cells_in_batch].par_iter().for_each(|item| {
+                    set_page_cell(
+                        taxonomy,
+                        page,
+                        item.idx as usize,
+                        item.value,
+                        capacity,
+                        value_bits,
+                        value_mask,
+                    );
+                });
+            }
+
+            leftover = total_bytes - consumed_bytes;
+            if leftover > 0 {
+                let raw_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        batch_buf.as_mut_ptr() as *mut u8,
+                        BATCH_SIZE * cell_size,
+                    )
+                };
+                raw_bytes.copy_within(consumed_bytes..total_bytes, 0);
+            }
+        }
+    } else {
+        // Large-shard fallback (shard > 16 GiB, e.g. 32 GiB / 64 GiB): 16-byte Slot<u32>
+        let cell_size = std::mem::size_of::<Slot<u32>>();
+        let mut batch_buf = vec![Slot::new(0usize, 0u32); BATCH_SIZE];
+        let mut leftover = 0usize;
+
+        loop {
+            let raw_bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    batch_buf.as_mut_ptr() as *mut u8,
+                    BATCH_SIZE * cell_size,
+                )
+            };
+            let bytes_read = reader.read(&mut raw_bytes[leftover..])?;
+            if bytes_read == 0 {
+                break;
+            }
+
+            let total_bytes = leftover + bytes_read;
+            let cells_in_batch = total_bytes / cell_size;
+            let consumed_bytes = cells_in_batch * cell_size;
+
+            if cells_in_batch > 0 {
+                batch_buf[..cells_in_batch].par_iter().for_each(|item| {
+                    set_page_cell(
+                        taxonomy,
+                        page,
+                        item.idx,
+                        item.value,
+                        capacity,
+                        value_bits,
+                        value_mask,
+                    );
+                });
+            }
+
+            leftover = total_bytes - consumed_bytes;
+            if leftover > 0 {
+                let raw_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        batch_buf.as_mut_ptr() as *mut u8,
+                        BATCH_SIZE * cell_size,
+                    )
+                };
+                raw_bytes.copy_within(consumed_bytes..total_bytes, 0);
+            }
         }
     }
 
@@ -304,59 +368,116 @@ pub fn convert_fna_to_k2_format<P: AsRef<Path>>(
 ) {
     let mut reader = BufferFastaReader::from_path(fna_file, 1).unwrap();
     let value_bits = hash_config.value_bits;
-    let cell_size = std::mem::size_of::<Slot<u32>>();
     let chunk_div = FastDivider::new(chunk_size as u64);
     let num_partitions = writers.len();
 
-    read_parallel(
-        &mut reader,
-        threads,
-        &meros,
-        |seqs| {
-            let mut buckets: Vec<Vec<Slot<u32>>> =
-                (0..num_partitions).map(|_| Vec::new()).collect();
+    if chunk_size <= u32::MAX as usize {
+        // Standard path (shard <= 16 GiB): 8-byte ChunkCell (-50% disk I/O)
+        let cell_size = std::mem::size_of::<ChunkCell>();
+        read_parallel(
+            &mut reader,
+            threads,
+            &meros,
+            |seqs| {
+                let mut buckets: Vec<Vec<ChunkCell>> =
+                    (0..num_partitions).map(|_| Vec::new()).collect();
 
-            for record in seqs {
-                let header = &record.header;
-                if let Some(ext_taxid) = id_to_taxon_map.get(&header.id) {
-                    let taxid = taxonomy.get_internal_id(*ext_taxid);
-                    record.body.apply_mut(|m_iter| {
-                        for (_, hash_key) in m_iter {
-                            let index: usize = hash_config.index(hash_key);
-                            let (partition_index, idx) = chunk_div.div_rem(index as u64);
-                            let cell = Slot::new(
-                                idx as usize,
-                                u32::hash_value(hash_key, value_bits, taxid),
-                            );
-                            if let Some(bucket) = buckets.get_mut(partition_index as usize) {
-                                bucket.push(cell);
+                for record in seqs {
+                    let header = &record.header;
+                    if let Some(ext_taxid) = id_to_taxon_map.get(&header.id) {
+                        let taxid = taxonomy.get_internal_id(*ext_taxid);
+                        record.body.apply_mut(|m_iter| {
+                            for (_, hash_key) in m_iter {
+                                let index: usize = hash_config.index(hash_key);
+                                let (partition_index, idx) = chunk_div.div_rem(index as u64);
+                                let cell = ChunkCell::new(
+                                    idx as u32,
+                                    u32::hash_value(hash_key, value_bits, taxid),
+                                );
+                                if let Some(bucket) = buckets.get_mut(partition_index as usize) {
+                                    bucket.push(cell);
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                 }
-            }
 
-            buckets
-        },
-        |record_sets| {
-            while let Some(data) = record_sets.next() {
-                let buckets = data.unwrap();
-                for (partition_index, bucket) in buckets.into_iter().enumerate() {
-                    if bucket.is_empty() {
-                        continue;
-                    }
-                    if let Some(writer) = writers.get_mut(partition_index) {
-                        let bytes = unsafe {
-                            std::slice::from_raw_parts(
-                                bucket.as_ptr() as *const u8,
-                                bucket.len() * cell_size,
-                            )
-                        };
-                        writer.write_all(bytes).unwrap();
+                buckets
+            },
+            |record_sets| {
+                while let Some(data) = record_sets.next() {
+                    let buckets = data.unwrap();
+                    for (partition_index, bucket) in buckets.into_iter().enumerate() {
+                        if bucket.is_empty() {
+                            continue;
+                        }
+                        if let Some(writer) = writers.get_mut(partition_index) {
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    bucket.as_ptr() as *const u8,
+                                    bucket.len() * cell_size,
+                                )
+                            };
+                            writer.write_all(bytes).unwrap();
+                        }
                     }
                 }
-            }
-        },
-    )
-    .expect("failed");
+            },
+        )
+        .expect("failed");
+    } else {
+        // Large-shard fallback (shard > 16 GiB, e.g. 32 GiB / 64 GiB): 16-byte Slot<u32>
+        let cell_size = std::mem::size_of::<Slot<u32>>();
+        read_parallel(
+            &mut reader,
+            threads,
+            &meros,
+            |seqs| {
+                let mut buckets: Vec<Vec<Slot<u32>>> =
+                    (0..num_partitions).map(|_| Vec::new()).collect();
+
+                for record in seqs {
+                    let header = &record.header;
+                    if let Some(ext_taxid) = id_to_taxon_map.get(&header.id) {
+                        let taxid = taxonomy.get_internal_id(*ext_taxid);
+                        record.body.apply_mut(|m_iter| {
+                            for (_, hash_key) in m_iter {
+                                let index: usize = hash_config.index(hash_key);
+                                let (partition_index, idx) = chunk_div.div_rem(index as u64);
+                                let cell = Slot::new(
+                                    idx as usize,
+                                    u32::hash_value(hash_key, value_bits, taxid),
+                                );
+                                if let Some(bucket) = buckets.get_mut(partition_index as usize) {
+                                    bucket.push(cell);
+                                }
+                            }
+                        });
+                    }
+                }
+
+                buckets
+            },
+            |record_sets| {
+                while let Some(data) = record_sets.next() {
+                    let buckets = data.unwrap();
+                    for (partition_index, bucket) in buckets.into_iter().enumerate() {
+                        if bucket.is_empty() {
+                            continue;
+                        }
+                        if let Some(writer) = writers.get_mut(partition_index) {
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    bucket.as_ptr() as *const u8,
+                                    bucket.len() * cell_size,
+                                )
+                            };
+                            writer.write_all(bytes).unwrap();
+                        }
+                    }
+                }
+            },
+        )
+        .expect("failed");
+    }
 }

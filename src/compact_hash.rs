@@ -117,6 +117,7 @@ pub fn advise_hugepage<T>(slice: &[T]) {
 
 pub const SAMPLE_BLOCK_COMPACT: u32 = 0;
 pub const SAMPLE_BLOCK_WIDE: u32 = 1;
+pub const SAMPLE_BLOCK_HUGE: u32 = 2;
 
 /// 12-byte block header written once per `(file_index, batch)` in `sample_*.k2`,
 /// eliminating per-slot `file_index` duplication across billions of records.
@@ -178,6 +179,48 @@ impl WideSlot {
             compacted,
             kmer_id,
         }
+    }
+}
+
+/// 24-byte huge slot fallback for `sample_*.k2` when `hash_capacity > u32::MAX`
+/// (i.e. shards larger than 16 GiB, such as 32 GiB / 64 GiB shards).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HugeSlot {
+    pub rem: u64,
+    pub seq_id: u32,
+    pub compacted: u32,
+    pub kmer_id: u32,
+    pub _pad: u32,
+}
+
+impl HugeSlot {
+    #[inline(always)]
+    pub fn new(rem: u64, seq_id: u32, compacted: u32, kmer_id: u32) -> Self {
+        Self {
+            rem,
+            seq_id,
+            compacted,
+            kmer_id,
+            _pad: 0,
+        }
+    }
+}
+
+/// 8-byte zero-padding cell for database build intermediate files (`chunk_*.k2`).
+/// Replaces 16-byte `Slot<u32>` (8B `usize` + 4B `u32` + 4B padding), cutting
+/// `chunk_db` -> `build_db` intermediate disk usage and I/O by 50%.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkCell {
+    pub idx: u32,
+    pub value: u32,
+}
+
+impl ChunkCell {
+    #[inline(always)]
+    pub fn new(idx: u32, value: u32) -> Self {
+        Self { idx, value }
     }
 }
 

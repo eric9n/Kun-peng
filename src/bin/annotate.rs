@@ -1,7 +1,7 @@
 use clap::Parser;
 use kun_peng::compact_hash::{
-    read_next_page, Compact, CompactSlot, HashConfig, Page, Row, SampleBlockHeader, WideSlot,
-    SAMPLE_BLOCK_COMPACT, SAMPLE_BLOCK_WIDE,
+    read_next_page, Compact, CompactSlot, HashConfig, HugeSlot, Page, Row, SampleBlockHeader,
+    WideSlot, SAMPLE_BLOCK_COMPACT, SAMPLE_BLOCK_HUGE, SAMPLE_BLOCK_WIDE,
 };
 use kun_peng::utils::{find_and_sort_files, get_file_limit, open_file};
 use rayon::prelude::*;
@@ -110,6 +110,7 @@ fn clean_up_writers(
 enum BlockPayload {
     Compact(Vec<CompactSlot>),
     Wide(Vec<WideSlot>),
+    Huge(Vec<HugeSlot>),
 }
 
 struct SampleBlock {
@@ -169,6 +170,16 @@ fn read_slab<R: Read>(reader: &mut R, slab_budget_bytes: usize) -> io::Result<Ve
                 reader.read_exact(raw)?;
                 bytes_accum += byte_len;
                 BlockPayload::Wide(slots)
+            }
+            SAMPLE_BLOCK_HUGE => {
+                let mut slots = vec![HugeSlot::new(0, 0, 0, 0); count];
+                let byte_len = count * std::mem::size_of::<HugeSlot>();
+                let raw = unsafe {
+                    std::slice::from_raw_parts_mut(slots.as_mut_ptr() as *mut u8, byte_len)
+                };
+                reader.read_exact(raw)?;
+                bytes_accum += byte_len;
+                BlockPayload::Huge(slots)
             }
             other => {
                 return Err(io::Error::new(
@@ -230,6 +241,42 @@ fn probe_compact_chunk(
 #[inline]
 fn probe_wide_chunk(
     chunk: &[WideSlot],
+    page: &Page,
+    value_bits: usize,
+    value_mask: usize,
+    bin_threads: u32,
+    is_pow2_bins: bool,
+    bin_mask: u32,
+) -> Vec<Vec<Row>> {
+    const PREFETCH_DIST: usize = 24;
+    let mut buckets: Vec<Vec<Row>> = (0..bin_threads as usize).map(|_| Vec::new()).collect();
+    let len = chunk.len();
+
+    for i in 0..len {
+        if i + PREFETCH_DIST < len {
+            page.prefetch_index(chunk[i + PREFETCH_DIST].rem as usize);
+        }
+        let slot = &chunk[i];
+        let compacted = slot.compacted;
+        let taxid = page.find_index(slot.rem as usize, compacted, value_bits, value_mask);
+        if taxid > 0 {
+            let seq_id = slot.seq_id;
+            let high = u32::combined(compacted, taxid, value_bits);
+            let row = Row::new(high, seq_id, slot.kmer_id);
+            let b = if is_pow2_bins {
+                (seq_id & bin_mask) as usize
+            } else {
+                (seq_id % bin_threads) as usize
+            };
+            buckets[b].push(row);
+        }
+    }
+    buckets
+}
+
+#[inline]
+fn probe_huge_chunk(
+    chunk: &[HugeSlot],
     page: &Page,
     value_bits: usize,
     value_mask: usize,
@@ -393,6 +440,26 @@ where
                                 .par_chunks(sub_len)
                                 .map(|chunk| {
                                     probe_wide_chunk(
+                                        chunk,
+                                        page,
+                                        value_bits,
+                                        value_mask,
+                                        bin_threads,
+                                        is_pow2_bins,
+                                        bin_mask,
+                                    )
+                                })
+                                .collect();
+                            for b in sub {
+                                results.push((fi, b));
+                            }
+                        }
+                        BlockPayload::Huge(slots) => {
+                            let sub_len = (slots.len() / target_chunks).clamp(4096, 65_536);
+                            let sub: Vec<Vec<Vec<Row>>> = slots
+                                .par_chunks(sub_len)
+                                .map(|chunk| {
+                                    probe_huge_chunk(
                                         chunk,
                                         page,
                                         value_bits,
