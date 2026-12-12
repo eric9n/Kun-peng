@@ -278,6 +278,7 @@ bash cal_memory.sh test_database
 - [docs/build-db-demo.md](docs/build-db-demo.md): build a database from downloads or local FASTA
 - [docs/classify-demo.md](docs/classify-demo.md): integrated and direct classification workflows
 - [docs/hashshard-demo.md](docs/hashshard-demo.md): convert a Kraken 2 database
+- [docs/technical-note-v0.8.5.md](docs/technical-note-v0.8.5.md): algorithmic/data-structure update and n=3 replicated benchmark note (`v0.7.13` -> `v0.8.5`)
 - [examples/README.md](examples/README.md): runnable Rust examples
 
 ## Citation
