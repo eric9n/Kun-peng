@@ -7,7 +7,7 @@
 
 Kun-peng is a metagenomic classifier designed for large reference collections. It keeps memory usage practical by splitting the database into hash shards and loading only the shards needed for the current reads.
 
-Compared with v0.7.10, the version reported in our paper, the current release (v0.8.5) is substantially faster on the same database and samples. Kun-peng-M now takes 1.5 min instead of 5.9 min (3.9× faster), making it 4.7× faster than Kraken 2 while using only 12% of its memory. Kun-peng-F takes 0.85 min instead of 1.5 min (1.8× faster), 8.4× faster than Kraken 2 at comparable memory.
+**We further optimized Kun-peng and released v0.8.5.** Using the same reference genomes as in the paper, database construction now takes 58 min instead of 4.6 h (about 4.8× faster), with peak memory unchanged. On the same database and samples, v0.8.5 is also substantially faster than v0.7.10, the version reported in our paper: Kun-peng-M now takes 1.5 min instead of 5.9 min (3.9× faster), making it 4.7× faster than Kraken 2 while using only 12% of its memory; Kun-peng-F takes 0.85 min instead of 1.5 min (1.8× faster), 8.4× faster than Kraken 2 at comparable memory. **In summary, v0.8.5 accelerates both database construction and classification relative to the published version, with peak memory for database construction unchanged.**
 
 ## How It Works
 
